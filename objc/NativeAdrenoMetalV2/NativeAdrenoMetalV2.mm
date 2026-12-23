@@ -1921,6 +1921,8 @@ typedef NS_ENUM(uint8_t, NMV2IoSurfaceRootState) {
     uint32_t _strideBytes;
     uint32_t _gpuAccessMask; // 1 = RO (import ro coherent), 3 = RW (import rw)
     uint32_t _lastSyncedSeed; // IOSurfaceGetSeed() snapshot at last CPU-dirty sync for RW idle LRU reuse
+    uint32_t _commitSeed;     // nm_v2_clean_mode: the seed at the last commit that used the surface, or when it was mapped
+    BOOL _cleanAgain;         // and that commit was the first to see it
     uint32_t _refCount;
     std::atomic<uint8_t> _screen; // kNMV2Shown...: whether the display shows this surface; NotYet: ask again
     std::atomic<bool> _captureNoted;
@@ -8242,6 +8244,7 @@ static inline uint64_t nm_v2_air_compiler_idle_teardown_ns(void) {
                 return nil;
             }
             idleHit->_lastSyncedSeed = curSeed;
+            idleHit->_commitSeed = curSeed;
             idleHit->_state = NMV2IoSurfaceRootStateActive;
             idleHit->_refCount = 1u;
             [_ioSurfaceRootCond broadcast];
@@ -8432,6 +8435,7 @@ nmv2_ios_root_unlocked:
     pending->_res = rootInfo;
     pending->_gpuAccessMask = effGpuAccess ? effGpuAccess : 3u;
     pending->_lastSyncedSeed = initSyncedSeed;
+    pending->_commitSeed = initSyncedSeed;
     pending->_cacheEpoch = importEpoch;
     pending->_refCount = 1u;
     pending->_state = NMV2IoSurfaceRootStateActive;
@@ -9857,6 +9861,23 @@ nmv2_ios_root_unlocked:
     }
 }
 
+// NATIVE_METAL_CLEAN_CPU_WRITES: a surface that the CPU writes while a texture on it stays alive. The kernel gets the seed with every commit and could write
+// the CPU's cache back, but not every board lets it, and then the GPU reads old lines. 1: the driver writes it back at the commit, for the surfaces of this
+// command buffer whose seed has changed. 0, the default: as before. 2: as before, but the counters say what 1 would do.
+// The seed changes at the lock, not at the unlock. A commit in between would take a half written surface for done, so the next one does it once more.
+static int nm_v2_clean_mode(void) {
+    static const int mode = [] {
+        for (const char *name : {"NATIVE_METAL_CLEAN_CPU_WRITES", "NATIVE_METAL_CLEAN_CPU_WRITES_DEFAULT"}) {
+            const char *v = getenv(name);
+            if (v && *v >= '0' && *v <= '2' && !v[1]) return *v - '0';
+        }
+        return 0;
+    }();
+    return mode;
+}
+static std::atomic<uint64_t> sCleanCommits{0}, sCleanSurfaces{0}, sCleanAgain{0}, sCleanBytes{0};
+static std::atomic<uint32_t> sCleanTold{0};  // 2 also names the first surfaces
+
 - (int32_t)_commitBatchWithLiveSeeds:(NmV2CommandBatch *)batch
                             outFence:(uint64_t *)outFence {
     if (!_dev || !batch) return NM_V2_ERR_BACKEND;
@@ -9949,6 +9970,9 @@ nmv2_ios_root_unlocked:
     NmV2ImportSeed stackSeeds[128];
     uint32_t stackCount = 0u;
     std::vector<NmV2ImportSeed> heapSeeds;
+    const int cleanMode = nm_v2_clean_mode();
+    NSMutableArray<NMV2IoSurfaceRoot *> *cleaned = nil;
+    std::vector<uint32_t> cleanedSeeds;
     [_ioSurfaceRootCond lock];
     for (NMV2IoSurfaceRoot *r in _liveIoSurfaceRoots) {
         if (!r || r->_isNoCopyReservation || !r->_iosurface || r->_res.token_id == 0ULL) continue;
@@ -9962,6 +9986,13 @@ nmv2_ios_root_unlocked:
         entry.token_id = r->_res.token_id;
         entry.seed = IOSurfaceGetSeed(r->_iosurface);
         entry.reserved = 0u;
+        if (__builtin_expect(cleanMode != 0, 0) && (entry.seed != r->_commitSeed || r->_cleanAgain) &&
+            r->_res.coherency_mode != NM_COHERENCY_OWNED_COHERENT) {
+            if (cleanMode == 1) entry.reserved = 2u; /* NM_V2_IMPORT_SEED_FLAG_CLEAN */
+            if (!cleaned) cleaned = [NSMutableArray array];
+            [cleaned addObject:r];
+            cleanedSeeds.push_back(entry.seed);
+        }
         if (heapSeeds.empty() && stackCount < 128u) {
             stackSeeds[stackCount++] = entry;
         } else {
@@ -10009,6 +10040,30 @@ nmv2_ios_root_unlocked:
     if (profCommitSub) {
         gNmCpuProf.commitFfiNs.fetch_add(clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - tFfi0, std::memory_order_relaxed);
     }
+    if (cleaned && crc == NM_V2_OK) {
+        uint64_t again = 0, bytes = 0;
+        [_ioSurfaceRootCond lock];
+        for (NSUInteger i = 0; i < cleaned.count; ++i) {
+            NMV2IoSurfaceRoot *r = cleaned[i];
+            const BOOL fresh = cleanedSeeds[i] != r->_commitSeed;
+            again += !fresh;
+            bytes += r->_totalPinBytes;
+            r->_cleanAgain = fresh;
+            r->_commitSeed = cleanedSeeds[i];
+            if (cleanMode == 1) r->_lastSyncedSeed = cleanedSeeds[i];  // what a texture made later on a surface without one goes by
+            else if (sCleanTold < 48 && ++sCleanTold)
+                os_log(nm_v2_os_log(), "nmv2 cpu write: surface %u %zux%zu format %08x seed %u KiB %llu%{public}s", r->_iosurfaceId, IOSurfaceGetWidth(r->_iosurface),
+                       IOSurfaceGetHeight(r->_iosurface), (unsigned)IOSurfaceGetPixelFormat(r->_iosurface), cleanedSeeds[i], r->_totalPinBytes >> 10, fresh ? "" : " once more");
+        }
+        [_ioSurfaceRootCond unlock];
+        sCleanSurfaces += cleaned.count;
+        sCleanAgain += again;
+        sCleanBytes += bytes;
+    }
+    const uint64_t cleanCommits = cleanMode != 0 ? ++sCleanCommits : 0;
+    if (cleanCommits != 0 && (cleanCommits == 64 || (cleanCommits & 1023) == 0))
+        os_log(nm_v2_os_log(), "nmv2 cpu writes%{public}s: commits %llu surfaces %llu (%llu once more) KiB %llu", cleanMode == 2 ? " (only counted)" : "", cleanCommits,
+               sCleanSurfaces.load(), sCleanAgain.load(), sCleanBytes.load() >> 10);
     if (crc == NM_V2_OK) {
         logPassEmitPeriodic();
         const uint64_t nowNs = nm_v2_uptime_ns();
@@ -51909,6 +51964,8 @@ extern "C" void nm_v2_host_test_iosurface_idle_stats(id<MTLDevice> device,
     if (outIdleCount) *outIdleCount = (uint64_t)st->_idleIoSurfaceLru.count;
     [st->_ioSurfaceRootCond unlock];
 }
+
+extern "C" void nm_v2_host_test_cpu_writes(uint64_t out[3]) { out[0] = sCleanSurfaces; out[1] = sCleanAgain; out[2] = sCleanBytes; }
 
 extern "C" uint64_t nm_v2_host_test_texture_iosurface_root_token(id<MTLTexture> tex,
                                                                  uint32_t *outLastSyncedSeed) {

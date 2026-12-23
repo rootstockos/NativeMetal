@@ -764,6 +764,8 @@ pub struct NmV2MemoryStats {
 /// (every view on the root uses `MTLStorageModeManaged`, so CPU writes strictly flow through
 /// `didModifyRange:` -> `nm_v2_resource_mark_cpu_written`).
 pub const NM_V2_IMPORT_SEED_FLAG_MANAGED_NOCOPY: u32 = 1;
+/// The CPU wrote into this surface since the GPU last got it, and nobody else writes the CPU's cache back: do it before this commit.
+pub const NM_V2_IMPORT_SEED_FLAG_CLEAN: u32 = 2;
 
 /// Commit-time `IOSurfaceGetSeed()` / Managed NoCopy snapshot for upstream `UniXNU/Adreno740`
 /// Method 19 `P0-B1` (`NativeAdrenoAbiSubmitManifest` `cpu_tag` `impw` cache-clean skip) and
@@ -11433,8 +11435,9 @@ fn batch_commit_parts(
         let mut fence = 0u64;
         let mut before = 0u64;
         let mut next = parts.into_iter();
+        let mut seeds = std::borrow::Cow::Borrowed(import_seeds);
         loop {
-            let rc = batch_commit_impl(dev, batch, import_seeds, true, &mut fence);
+            let rc = batch_commit_impl(dev, batch, &seeds, true, &mut fence);
             if rc != NM_V2_OK {
                 // The caller takes a command buffer that fails here for one the GPU never saw.
                 if before != 0 {
@@ -11446,6 +11449,10 @@ fn batch_commit_parts(
             before = fence;
             d.cut_stats.commits.fetch_add(1, Ordering::Relaxed);
             let Some(plan) = next.next() else { break };
+            if seeds.iter().any(|e| e.reserved == NM_V2_IMPORT_SEED_FLAG_CLEAN) {
+                // Once per command buffer.
+                seeds.to_mut().iter_mut().filter(|e| e.reserved == NM_V2_IMPORT_SEED_FLAG_CLEAN).for_each(|e| e.reserved = 0);
+            }
             let Ok(mut now) = b.plan.lock() else {
                 return NM_V2_ERR_FAULT;
             };
@@ -12991,6 +12998,13 @@ fn batch_commit_impl(
                 }
             }
         }
+        for entry in import_seeds.iter().filter(|e| e.reserved == NM_V2_IMPORT_SEED_FLAG_CLEAN) {
+            if let Some(root_tok) = g.backend.imported_token(entry.token_id) {
+                if !clean_roots.iter().any(|(r, _)| r.id == root_tok.id) {
+                    clean_roots.push((root_tok, None));
+                }
+            }
+        }
         static DISABLE_FAST_PHASE3: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let fast_phase3 = !*DISABLE_FAST_PHASE3.get_or_init(|| {
             matches!(
@@ -14125,6 +14139,12 @@ fn batch_commit_impl(
         }
         NM_V2_OK
     })
+}
+
+#[cfg(all(feature = "host-mock", debug_assertions))]
+#[unsafe(no_mangle)]
+pub extern "C" fn nm_v2_host_test_set_clean_note(note: extern "C" fn(usize, usize)) {
+    let _ = backend_xnu_adreno::CLEAN_NOTE.set(note);
 }
 
 #[cfg(any(test, feature = "host-mock"))]

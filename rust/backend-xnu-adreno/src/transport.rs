@@ -841,7 +841,8 @@ impl XnuAdrenoTransport for MockXnuTransport {
                     abi_version: NATIVE_ADRENO_ABI_VERSION,
                     input_bits: 48,
                     output_bits: 40,
-                    flags: self.params_flags,
+                    // NM_MOCK_NO_COHERENCE, for tests: nobody looks into the CPU's cache for the GPU.
+                    flags: self.params_flags & if std::env::var_os("NM_MOCK_NO_COHERENCE").is_some() { !params_flags::OWNED_COHERENT } else { !0 },
                     max_bo_bytes: 512 * 1024 * 1024,
                 };
                 let b = as_bytes(&p);

@@ -500,9 +500,17 @@ fn arm64_release_store_barrier() {
     }
 }
 
+/// Told of every range written back, in tests.
+#[cfg(debug_assertions)]
+pub static CLEAN_NOTE: std::sync::OnceLock<extern "C" fn(usize, usize)> = std::sync::OnceLock::new();
+
 #[inline]
 pub fn clean_dcache_range_unlocked(ptr: usize, len: usize) {
     if ptr != 0 && len > 0 {
+        #[cfg(debug_assertions)]
+        if let Some(note) = CLEAN_NOTE.get() {
+            note(ptr, len);
+        }
         arm64_clean_dcache_range(ptr as *const u8, len);
     }
 }
@@ -5210,6 +5218,10 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
     }
 
     #[inline(always)]
+    pub fn imported_token(&self, token_id: u64) -> Option<NmResourceToken> {
+        self.bos.get(&token_id).filter(|b| b.is_imported).map(|b| b.token)
+    }
+
     pub fn is_imported_id(&self, token_id: u64) -> bool {
         if self.imported_inline_valid {
             let n = self.imported_inline_len as usize;
