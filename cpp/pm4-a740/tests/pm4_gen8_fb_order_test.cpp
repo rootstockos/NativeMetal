@@ -585,7 +585,8 @@ bool lrz_without_buffer(uint32_t size, bool load, bool stencil) {
 // A few draws over a kept picture that is compressed and as large as a screen, the first one reads it. Tiles would load and store all of
 // it, or all that the draws' scissors reach. NATIVE_METAL_A810_FB_TILES=1: tiles, as long as the other rules allow it.
 struct Rect { uint32_t x, y, w, h; };
-bool few_draws_that_read(const char *name, const std::vector<Rect> &clips, uint32_t load, uint32_t colors, bool direct, bool changed) {
+// `before`: a pass before it draws to the same picture. What it left in the color cache has to be in memory before the first draw that reads.
+bool few_draws_that_read(const char *name, const std::vector<Rect> &clips, uint32_t load, uint32_t colors, bool direct, bool changed, bool before = false) {
     constexpr uint64_t gen = 7;
     constexpr uint32_t W = 1170u, H = 2592u;
     const char *e = std::getenv("NATIVE_METAL_A810_FB_TILES");
@@ -629,11 +630,12 @@ bool few_draws_that_read(const char *name, const std::vector<Rect> &clips, uint3
 
     std::vector<uint8_t> pay;
     std::vector<NmCommandRecord> cmds;
+    uint32_t pass_id = 1u;
     auto cmd = [&](uint16_t op) -> NmCommandRecord & {
         NmCommandRecord r{};
         r.opcode = op;
         r.flags = op == NM_CMD_END_PASS ? NM_CMD_FLAG_SAFE_SPLIT_POINT : NM_CMD_FLAG_IN_UNSPLITTABLE_PASS;
-        r.pass_id = 1;
+        r.pass_id = pass_id;
         cmds.push_back(r);
         return cmds.back();
     };
@@ -644,12 +646,15 @@ bool few_draws_that_read(const char *name, const std::vector<Rect> &clips, uint3
         pay.resize(pay.size() + sizeof(v));
         std::memcpy(pay.data() + r.payload_offset, &v, sizeof(v));
     };
+    for (uint32_t pass = before ? 0u : 1u; pass < 2u; ++pass) {
+    pass_id = pass + 1u;
     auto &bp = cmd(NM_CMD_BEGIN_PASS);
     bp.resource_count = colors;
-    bp.inline_args[0] = bp.inline_args[1] = 1;
+    bp.inline_args[0] = pass_id;
+    bp.inline_args[1] = 1;
     with(bp, rp);
     for (size_t i = 0; i < clips.size(); ++i) {
-        pso.fs_flags = i ? 0u : 1u << 8u;  // the first reads color(0), and nothing is drawn before it: no barrier
+        pso.fs_flags = i || !pass ? 0u : 1u << 8u;  // the first reads color(0), and nothing is drawn before it: no barrier
         auto &bind = cmd(NM_CMD_BIND_RENDER_PIPELINE);
         bind.resource_start = 2;
         bind.resource_count = 2;
@@ -669,7 +674,8 @@ bool few_draws_that_read(const char *name, const std::vector<Rect> &clips, uint3
         d.inline_args[1] = 6ull << 32u;
         d.inline_args[2] = 1;
     }
-    cmd(NM_CMD_END_PASS).inline_args[0] = 1;
+    cmd(NM_CMD_END_PASS).inline_args[0] = pass_id;
+    }
     nm::pm4::IbLimits lim{};
     lim.emit_ib1_preamble = false;
     lim.max_dwords_per_ib = 1000000u;  // as the driver sets it: with the default 52 tiles are too many words
@@ -682,7 +688,26 @@ bool few_draws_that_read(const char *name, const std::vector<Rect> &clips, uint3
     nm_pm4_a740_get_pass_emit_stats(&stats);
     NmA740GmemTilePlan plan{};
     assert(nm_a740_plan_gmem_tiles_mrt_for_chip_ex(NM_ADRENO810_CHIP_ID, &rp, nullptr, 0u, nullptr, &plan) == NM_EMIT_OK);
-    const bool pass = st == NM_EMIT_OK && stats.sysmem_emitted == (direct ? 1u : 0u) && stats.gmem_emitted == (direct ? 0u : 1u);
+    bool clean = true;
+    if (before && direct && st == NM_EMIT_OK) {  // between the last draw of the pass before and the first one here: clean the color cache, forget what was read, wait
+        uint32_t draws = 0, seen = 0;
+        for (size_t i = 0; i < sb.words.size();) {
+            const uint32_t w = sb.words[i], op = w >> 28u == 7u ? (w >> 16u) & 0x7Fu : 0u;
+            const uint32_t ev = op == CP_EVENT_WRITE7 ? sb.words[i + 1u] & 0xFFu : 0u;
+            if (w >> 28u != 4u && w >> 28u != 7u) break;
+            if (op == CP_DRAW_INDX_OFFSET && ++draws > clips.size()) break;
+            if (draws == clips.size()) {
+                if (ev == CCU_CLEAN_COLOR || ev == CCU_FLUSH_COLOR) seen = 1u;
+                if (ev == CACHE_INVALIDATE7 && (seen & 1u)) seen |= 2u;
+                if (op == CP_WAIT_FOR_IDLE && seen == 3u) seen |= 4u;
+            }
+            i += 1u + (w >> 28u == 4u ? (w & 0x7Fu) : (w & 0x7FFFu));
+        }
+        clean = draws == clips.size() + 1u && seen == 7u;
+        std::printf("  %u draws until the one that reads, before it: cleaned %u, forgotten %u, waited %u\n", draws, seen & 1u, seen >> 1u & 1u, seen >> 2u);
+    }
+    const uint32_t passes = before ? 2u : 1u;
+    const bool pass = st == NM_EMIT_OK && clean && stats.sysmem_emitted == (direct ? passes : before ? 1u : 0u) && stats.gmem_emitted == (direct ? 0u : 1u);
     std::printf("%s %s, %zu draws: status %d, %llu passes tiled, %llu direct; the target has %u tiles of %ux%u\n", pass ? "PASS" : "FAIL", name, clips.size(), static_cast<int>(st),
                 (unsigned long long)stats.gmem_emitted, (unsigned long long)stats.sysmem_emitted, plan.total_tiles, plan.bin_w, plan.bin_h);
     return pass;
@@ -788,6 +813,7 @@ int main() {
     ok = few_draws_that_read("loaded, two over all of it", {label, all, all}, NM_LOAD_ACTION_LOAD, 1u, true, true) && ok;
     ok = few_draws_that_read("loaded, one over all of it", {label, all}, NM_LOAD_ACTION_LOAD, 1u, true, true) && ok;
     ok = few_draws_that_read("loaded, over all of it", {all}, NM_LOAD_ACTION_LOAD, 1u, true, true) && ok;
+    ok = few_draws_that_read("loaded, over what a pass has just drawn", {label, all, all}, NM_LOAD_ACTION_LOAD, 1u, true, true, true) && ok;
     ok = few_draws_that_read("loaded, in a corner", {small, small, small}, NM_LOAD_ACTION_LOAD, 1u, false, false) && ok;
     ok = few_draws_that_read("loaded, two targets", {label, all, all}, NM_LOAD_ACTION_LOAD, 2u, false, false) && ok;
     ok = few_draws_that_read("cleared, two over all of it", {label, all, all}, NM_LOAD_ACTION_CLEAR, 1u, false, false) && ok;
