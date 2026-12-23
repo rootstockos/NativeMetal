@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // NATIVE_METAL_CLEAN_CPU_WRITES: surfaces that the CPU writes while a texture on them stays alive, on a board where nobody looks into the CPU's cache for the
 // GPU. The test holds what the memory behind the cache would hold in the worst case: only what the driver wrote back. When a commit returns, that must be the
-// frame of every surface the command buffer reads (1), and without the switch it is the old one (0 and 2), which 2 has counted like 1.
+// frame of every surface the command buffer reads (1, the default), and with 0 and 2 it is the old one, which 2 has counted like 1.
 #import <Foundation/Foundation.h>
 #import <IOSurface/IOSurface.h>
 #import <Metal/Metal.h>
@@ -83,7 +83,7 @@ int main() {
     setenv("NM_MOCK_CHIP_ID", "44010000", 1);
     setenv("NM_MOCK_NO_COHERENCE", "1", 1);
     const char *m = getenv("NATIVE_METAL_CLEAN_CPU_WRITES");
-    sMode = m ? atoi(m) : 0;
+    sMode = m ? atoi(m) : 1;
     setvbuf(stdout, nullptr, _IOLBF, 0);
     nm_v2_host_test_set_clean_note(note);
     @autoreleasepool {

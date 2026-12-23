@@ -9862,8 +9862,8 @@ nmv2_ios_root_unlocked:
 }
 
 // NATIVE_METAL_CLEAN_CPU_WRITES: a surface that the CPU writes while a texture on it stays alive. The kernel gets the seed with every commit and could write
-// the CPU's cache back, but not every board lets it, and then the GPU reads old lines. 1: the driver writes it back at the commit, for the surfaces of this
-// command buffer whose seed has changed. 0, the default: as before. 2: as before, but the counters say what 1 would do.
+// the CPU's cache back, but not every board lets it, and then the GPU reads old lines. 1, the default: the driver writes it back at the commit, for the
+// surfaces of this command buffer whose seed has changed. 0: it leaves that to the kernel. 2: as 0, but the counters say what 1 would do.
 // The seed changes at the lock, not at the unlock. A commit in between would take a half written surface for done, so the next one does it once more.
 static int nm_v2_clean_mode(void) {
     static const int mode = [] {
@@ -9871,7 +9871,7 @@ static int nm_v2_clean_mode(void) {
             const char *v = getenv(name);
             if (v && *v >= '0' && *v <= '2' && !v[1]) return *v - '0';
         }
-        return 0;
+        return 1;
     }();
     return mode;
 }
@@ -9986,7 +9986,7 @@ static std::atomic<uint32_t> sCleanTold{0};  // 2 also names the first surfaces
         entry.token_id = r->_res.token_id;
         entry.seed = IOSurfaceGetSeed(r->_iosurface);
         entry.reserved = 0u;
-        if (__builtin_expect(cleanMode != 0, 0) && (entry.seed != r->_commitSeed || r->_cleanAgain) &&
+        if (cleanMode != 0 && (entry.seed != r->_commitSeed || r->_cleanAgain) &&
             r->_res.coherency_mode != NM_COHERENCY_OWNED_COHERENT) {
             if (cleanMode == 1) entry.reserved = 2u; /* NM_V2_IMPORT_SEED_FLAG_CLEAN */
             if (!cleaned) cleaned = [NSMutableArray array];
