@@ -8,54 +8,71 @@
 #include "nmv2_xr10_test.mm"
 #include "../NMV2Video.h"
 
-extern "C" id<MTLComputePipelineState> nm_v2_host_test_video_pipeline;
+extern "C" id<MTLComputePipelineState> nm_v2_host_test_video_pipeline[2];
 extern "C" uint32_t nm_v2_host_test_video_fail;
 extern "C" void nm_v2_host_test_video(uint32_t *pictures, uint64_t *bytes);
 
-struct Kind { uint32_t code, format; bool full, half; };
-static const Kind kKinds[] = {{'420v', 500, false, true}, {'420f', 500, true, true}};
+struct Kind { uint32_t code, format; bool full, half; uint32_t bytes, planes, second; };
+static const Kind kKinds[] = {{'420v', 500, false, true, 1, 2, 0}, {'420f', 500, true, true, 1, 2, 0}, {'x420', 505, false, true, 2, 2, 0}, {'xf20', 505, true, true, 2, 2, 0},
+                              {'422v', 502, false, false, 1, 2, 0}, {'422f', 502, true, false, 1, 2, 0}, {'x422', 506, false, false, 2, 2, 0}, {'xf22', 506, true, false, 2, 2, 0},
+                              {'yuvs', 501, false, false, 1, 1, 0}, {'yuvf', 501, true, false, 1, 1, 0}, {'2vuy', 562, false, false, 1, 1, 1}};
 struct Video {
     IOSurfaceRef s;
     Kind kind;
     uint32_t w, h, cw, ch, matrix;
     std::string name;
-    uint8_t *plane(size_t p) const { return (uint8_t *)IOSurfaceGetBaseAddressOfPlane(s, p); }
-    size_t row(size_t p) const { return IOSurfaceGetBytesPerRowOfPlane(s, p); }
+    uint8_t *plane(size_t p) const { return (uint8_t *)(kind.planes == 1 ? IOSurfaceGetBaseAddress(s) : IOSurfaceGetBaseAddressOfPlane(s, p)); }
+    size_t row(size_t p) const { return kind.planes == 1 ? IOSurfaceGetBytesPerRow(s) : IOSurfaceGetBytesPerRowOfPlane(s, p); }
+    uint32_t bytes(size_t p) const { return kind.planes == 1 ? 2 * w : p ? 2 * cw * kind.bytes : w * kind.bytes; }   // of a row
     void show(uint32_t seed) const {   // a new frame
         std::mt19937 rnd(seed);
         IOSurfaceLock(s, 0, nullptr);
-        for (uint32_t y = 0; y < h; ++y) for (uint32_t x = 0; x < w; ++x) plane(0)[y * row(0) + x] = (uint8_t)rnd();
-        for (uint32_t y = 0; y < ch; ++y) for (uint32_t x = 0; x < 2 * cw; ++x) plane(1)[y * row(1) + x] = (uint8_t)rnd();
+        for (size_t p = 0; p < kind.planes; ++p) for (uint32_t y = 0; y < (p ? ch : h); ++y) for (uint32_t x = 0; x < bytes(p); x += kind.bytes) {
+            const uint16_t v = (uint16_t)((rnd() & 1023) << 6);
+            if (kind.bytes == 2) memcpy(plane(p) + y * row(p) + x, &v, 2);
+            else plane(p)[y * row(p) + x] = (uint8_t)(v >> 8);
+        }
         IOSurfaceUnlock(s, 0, nullptr);
     }
 };
-static float between(const uint8_t *p, size_t row, uint32_t w, uint32_t h, uint32_t k, float x, float y) {   // the linear filter of the texture unit
+struct Planes { const uint8_t *at[2]; size_t row[2]; uint32_t cw, ch, bytes, planes, second; };   // what the shader reads
+static float unit(const uint8_t *p, uint32_t bytes) { uint16_t v; if (bytes == 1) return (float)*p / 255; memcpy(&v, p, 2); return (float)v / 65535; }
+static float color(const Planes &p, uint32_t k, float x, float y) {   // the linear filter of the texture unit, or what the shader does itself
     x -= 0.5f; y -= 0.5f;
     const int x0 = (int)floorf(x), y0 = (int)floorf(y);
     const float u = x - x0, v = y - y0;
-    const auto at = [&](int i, int j) { return (float)p[(size_t)std::min(std::max(j, 0), (int)h - 1) * row + (size_t)std::min(std::max(i, 0), (int)w - 1) * 2 + k] / 255; };
+    const auto at = [&](int i, int j) {
+        const size_t cx = (size_t)std::min(std::max(i, 0), (int)p.cw - 1), cy = (size_t)std::min(std::max(j, 0), (int)p.ch - 1);
+        return p.planes == 1 ? unit(p.at[0] + cy * p.row[0] + cx * 4 + 2 * k + 1 - p.second, 1) : unit(p.at[1] + cy * p.row[1] + (cx * 2 + k) * p.bytes, p.bytes);
+    };
     return (at(x0, y0) * (1 - u) + at(x0 + 1, y0) * u) * (1 - v) + (at(x0, y0 + 1) * (1 - u) + at(x0 + 1, y0 + 1) * u) * v;
 }
-static void convert(const uint8_t *y, size_t yRow, const uint8_t *c, size_t cRow, uint32_t cw, uint32_t ch, const NMV2VideoNumbers &n, uint32_t px, uint32_t py, uint8_t out[4]) {
-    const float cx = (px + 0.5f) * n.scale[0] * cw, cy = (py + 0.5f) * n.scale[1] * ch;
-    const float v[4] = {(float)y[py * yRow + px] / 255, between(c, cRow, cw, ch, 0, cx, cy), between(c, cRow, cw, ch, 1, cx, cy), 1};
+static void convert(const Planes &p, const NMV2VideoNumbers &n, uint32_t px, uint32_t py, uint8_t out[4]) {
+    const float cx = (px + 0.5f) * n.scale[0] * p.cw, cy = (py + 0.5f) * n.scale[1] * p.ch;
+    const uint8_t *y = p.at[0] + py * p.row[0] + (p.planes == 1 ? 2 * px + p.second : px * p.bytes);
+    const float v[4] = {unit(y, p.bytes), color(p, 0, cx, cy), color(p, 1, cx, cy), 1};
+    uint32_t c[3];
     for (int i = 0; i < 3; ++i) {
         float sum = 0;
         for (int k = 0; k < 4; ++k) sum += v[k] * n.rows[i][k];
-        out[i] = (uint8_t)(fminf(fmaxf(sum, 0), 1) * 255 + 0.5f);
+        c[i] = (uint32_t)(fminf(fmaxf(sum, 0), 1) * (p.bytes == 2 ? 1023 : 255) + 0.5f);
     }
-    out[3] = 255;
+    const uint32_t ten = 3u << 30 | c[2] << 20 | c[1] << 10 | c[0], eight = 255u << 24 | c[2] << 16 | c[1] << 8 | c[0];
+    memcpy(out, p.bytes == 2 ? &ten : &eight, 4);
 }
 static std::set<uint64_t> sPictures;   // every address a picture ever had
 static bool video(uint64_t shader, uint64_t set, uint32_t w, uint32_t h, const uint32_t *p) {
     for (uint64_t k : sSpace->kernels) if (k == shader) return false;
     if (sSpace->kernels.size() < 4) return false;
     if (p[1] != (w + 7) / 8 || p[2] != (h + 7) / 8 || p[3] != 1) wrong("groups of the video shader");
-    const Image y = image(set + 64 * 32), c = image(set + 64 * 33), to = image(set + 64 * 34);
+    const Image y = image(set + 64 * 32), to = image(set + 64 * 34);
+    const bool pairs = y.format == 15, ten = to.format == kTen;
+    const Image c = pairs ? Image{} : image(set + 64 * 33);
     const uint32_t *b = (const uint32_t *)at(set, 64);
     NMV2VideoNumbers n;
     memcpy(&n, at(b[0] | (uint64_t)(b[1] & 0x1ffff) << 32, sizeof n), sizeof n);
-    if (y.format != 3 || c.format != 15 || to.format != kBytes || !y.linear || !c.linear || y.w != w || y.h != h || to.w != w || to.h != h) {
+    if ((!pairs && (y.format != (ten ? kR16 : 3) || c.format != (ten ? kRg16 : 15) || !c.linear)) || (to.format != kBytes && !ten) || !y.linear || y.w != w || y.h != h || to.w != w ||
+        to.h != h || n.second > pairs) {
         char t[160];
         snprintf(t, sizeof t, "the video shader with formats 0x%x 0x%x 0x%x, %ux%u %ux%u for %ux%u", y.format, c.format, to.format, y.w, y.h, to.w, to.h, w, h);
         wrong(t);
@@ -65,25 +82,28 @@ static bool video(uint64_t shader, uint64_t set, uint32_t w, uint32_t h, const u
     sPictures.insert(to.va);
     sSpace->names[to.va] = name(y.va);
     sLog.push_back("rgb " + name(y.va));
+    const uint32_t bytes = ten ? 2 : 1, luma = w * (pairs ? 2 : bytes), colors = c.w * 2 * bytes;
     for (uint32_t r = 0; r < h; ++r) {
-        touch(y.va + (uint64_t)r * y.pitch, w, false, kShader);
+        touch(y.va + (uint64_t)r * y.pitch, luma, false, kShader);
         touch(to.va + (uint64_t)r * to.pitch, w * 4, true, kShader);
     }
-    for (uint32_t r = 0; r < c.h; ++r) touch(c.va + (uint64_t)r * c.pitch, c.w * 2, false, kShader);
-    const uint8_t *luma = at(y.va, (uint64_t)y.pitch * (h - 1) + w), *colors = at(c.va, (uint64_t)c.pitch * (c.h - 1) + c.w * 2);
+    for (uint32_t r = 0; r < c.h; ++r) touch(c.va + (uint64_t)r * c.pitch, colors, false, kShader);
+    const Planes p2 = {{at(y.va, (uint64_t)y.pitch * (h - 1) + luma), pairs ? nullptr : at(c.va, (uint64_t)c.pitch * (c.h - 1) + colors)}, {y.pitch, c.pitch},
+                       pairs ? w / 2 : c.w, pairs ? h : c.h, bytes, pairs ? 1u : 2u, n.second};
     uint8_t *out = at(to.va, (uint64_t)to.pitch * h);
-    for (uint32_t r = 0; r < h; ++r) for (uint32_t x = 0; x < w; ++x) convert(luma, y.pitch, colors, c.pitch, c.w, c.h, n, x, r, out + (size_t)r * to.pitch + x * 4);
+    for (uint32_t r = 0; r < h; ++r) for (uint32_t x = 0; x < w; ++x) convert(p2, n, x, r, out + (size_t)r * to.pitch + x * 4);
     return true;
 }
 
 static Video film(uint32_t w, uint32_t h, const Kind &kind, uint32_t matrix, const char *name) {
-    const uint32_t cw = (w + 1) / 2, ch = kind.half ? (h + 1) / 2 : h, row = (w + 1 + 127) & ~127u, second = (row * h + 16383) & ~16383u;
+    const uint32_t cw = (w + 1) / 2, ch = kind.half ? (h + 1) / 2 : h, row = ((w + 1) * (kind.planes == 1 ? 2 : kind.bytes) + 127) & ~127u, second = (row * h + 16383) & ~16383u;
     const auto plane = [&](uint32_t pw, uint32_t ph, uint32_t bytes, uint32_t offset) {
-        return @{(id)kIOSurfacePlaneWidth: @(pw), (id)kIOSurfacePlaneHeight: @(ph), (id)kIOSurfacePlaneBytesPerElement: @(bytes), (id)kIOSurfacePlaneBytesPerRow: @(row),
+        return @{(id)kIOSurfacePlaneWidth: @(pw), (id)kIOSurfacePlaneHeight: @(ph), (id)kIOSurfacePlaneBytesPerElement: @(bytes * kind.bytes), (id)kIOSurfacePlaneBytesPerRow: @(row),
                  (id)kIOSurfacePlaneOffset: @(offset), (id)kIOSurfacePlaneSize: @(row * ph)};
     };
-    Video v = {IOSurfaceCreate((__bridge CFDictionaryRef)@{(id)kIOSurfaceWidth: @(w), (id)kIOSurfaceHeight: @(h), (id)kIOSurfacePixelFormat: @(kind.code),
-        (id)kIOSurfacePlaneInfo: @[plane(w, h, 1, 0), plane(cw, ch, 2, second)], (id)kIOSurfaceAllocSize: @(second + ((row * ch + 16383) & ~16383u))}), kind, w, h, cw, ch, matrix, name};
+    Video v = {IOSurfaceCreate((__bridge CFDictionaryRef)(kind.planes == 1 ? @{(id)kIOSurfaceWidth: @(w), (id)kIOSurfaceHeight: @(h), (id)kIOSurfacePixelFormat: @(kind.code),
+        (id)kIOSurfaceBytesPerElement: @2, (id)kIOSurfaceBytesPerRow: @(row)} : @{(id)kIOSurfaceWidth: @(w), (id)kIOSurfaceHeight: @(h), (id)kIOSurfacePixelFormat: @(kind.code),
+        (id)kIOSurfacePlaneInfo: @[plane(w, h, 1, 0), plane(cw, ch, 2, second)], (id)kIOSurfaceAllocSize: @(second + ((row * ch + 16383) & ~16383u))})), kind, w, h, cw, ch, matrix, name};
     if (!v.s) abort();
     if (matrix) IOSurfaceSetValue(v.s, CFSTR("IOSurfaceYCbCrMatrix"), matrix == 1 ? CFSTR("ITU_R_709_2") : matrix == 9 ? CFSTR("ITU_R_2020") : CFSTR("ITU_R_601_4"));
     v.show(sSeed++);
@@ -96,8 +116,8 @@ static id<MTLTexture> bare(id<MTLDevice> dev, const Video &v, MTLPixelFormat f, 
     return [dev newTextureWithDescriptor:d iosurface:v.s plane:plane];
 }
 static id<MTLTexture> on(id<MTLDevice> dev, const Video &v) {
-    for (NSUInteger p = 0; p < 2; ++p) {   // the same memory under the same address
-        id<MTLTexture> t = bare(dev, v, p ? MTLPixelFormatRG8Unorm : MTLPixelFormatR8Unorm, p);
+    for (NSUInteger p = 0; p < v.kind.planes; ++p) {   // the same memory under the same address
+        id<MTLTexture> t = bare(dev, v, v.kind.bytes == 2 ? (p ? MTLPixelFormatRG16Unorm : MTLPixelFormatR16Unorm) : p || v.kind.planes == 1 ? MTLPixelFormatRG8Unorm : MTLPixelFormatR8Unorm, p);
         void *cpu;
         uint64_t bytes;
         const uint64_t va = nm_v2_host_test_memory(t, &cpu, &bytes);
@@ -110,15 +130,16 @@ static id<MTLTexture> on(id<MTLDevice> dev, const Video &v) {
     return [dev newTextureWithDescriptor:d iosurface:v.s plane:0];
 }
 static std::vector<uint8_t> want(const Video &v) {
-    const NMV2VideoNumbers n = nmv2_video_numbers((int32_t)v.matrix, v.kind.full, 8, v.cw, v.ch, v.kind.half);
+    const NMV2VideoNumbers n = nmv2_video_numbers((int32_t)v.matrix, v.kind.full, 8 * v.kind.bytes - (v.kind.bytes == 2 ? 6 : 0), v.cw, v.ch, v.kind.half);
+    const Planes p = {{v.plane(0), v.kind.planes == 2 ? v.plane(1) : nullptr}, {v.row(0), v.kind.planes == 2 ? v.row(1) : 0}, v.cw, v.ch, v.kind.bytes, v.kind.planes, v.kind.second};
     std::vector<uint8_t> out((size_t)v.w * v.h * 4);
-    for (uint32_t y = 0; y < v.h; ++y) for (uint32_t x = 0; x < v.w; ++x) convert(v.plane(0), v.row(0), v.plane(1), v.row(1), v.cw, v.ch, n, x, y, &out[(size_t)(y * v.w + x) * 4]);
+    for (uint32_t y = 0; y < v.h; ++y) for (uint32_t x = 0; x < v.w; ++x) convert(p, n, x, y, &out[(size_t)(y * v.w + x) * 4]);
     return out;
 }
-static std::string pixels(const Surface &s, const std::vector<uint8_t> &rgb, MTLScissorRect r) {
+static std::string pixels(const Surface &s, const std::vector<uint8_t> &rgb, MTLScissorRect r, bool ten = false) {
     size_t bad = 0;
     for (uint32_t y = (uint32_t)r.y; y < r.y + r.height; ++y) for (uint32_t x = (uint32_t)r.x; x < r.x + r.width; ++x)
-        bad += !(s.get(x, y) == codes(unorm(&rgb[(size_t)(y * s.w + x) * 4]), false, false));
+        bad += !(s.get(x, y) == codes((ten ? tens : unorm)(&rgb[(size_t)(y * s.w + x) * 4]), false, false));
     return bad ? std::to_string(bad) + " pixels are wrong" : "";
 }
 static void expect(const std::string &what, const std::string &have, const std::string &should, const std::string &bad = "") {
@@ -127,7 +148,7 @@ static void expect(const std::string &what, const std::string &have, const std::
 static uint32_t pictures(uint64_t *bytes = nullptr) { uint32_t n; uint64_t b; nm_v2_host_test_video(&n, &b); if (bytes) *bytes = b; return n; }
 
 static void frames(const Kind &kind, uint32_t matrix, uint32_t w, uint32_t h) {
-    const std::string which = std::to_string(kind.format) + (kind.full ? " full" : " video") + " range, matrix " + std::to_string(matrix) + ", " + std::to_string(w) + "x" + std::to_string(h) + ": ";
+    const std::string which = std::string{(char)(kind.code >> 24), (char)(kind.code >> 16), (char)(kind.code >> 8), (char)kind.code} + " as " + std::to_string(kind.format) + (kind.full ? " full" : " video") + " range, matrix " + std::to_string(matrix) + ", " + std::to_string(w) + "x" + std::to_string(h) + ": ";
     const Video a = film(w, h, kind, matrix, "A"), b = film(w, h, kind, matrix, "B");
     const Surface s = surface(w, h, false, 0, "S");
     id<MTLTexture> ta = on(app.dev, a), tb = on(app.dev, b), ts = on(app.dev, s, kFormat[2]);
@@ -144,8 +165,8 @@ static void frames(const Kind &kind, uint32_t matrix, uint32_t w, uint32_t h) {
         [e endEncoding];
         run(cb);
         const std::string l = log();
-        if (frame == 0 || frame == 4) expect(which + "frame " + std::to_string(frame), l, "rgb A, clear, draw A, draw A, pack S", pixels(s, want(a), all));
-        else if (!pixels(s, want(a), all).empty()) check(which + "a frame", false, pixels(s, want(a), all));
+        if (frame == 0 || frame == 4) expect(which + "frame " + std::to_string(frame), l, "rgb A, clear, draw A, draw A, pack S", pixels(s, want(a), all, kind.bytes == 2));
+        else if (!pixels(s, want(a), all, kind.bytes == 2).empty()) check(which + "a frame", false, pixels(s, want(a), all, kind.bytes == 2));
     }
     {   // bound in the middle of a pass, two films, and a second pass
         id<MTLCommandBuffer> cb = [app.queue commandBuffer];
@@ -158,7 +179,7 @@ static void frames(const Kind &kind, uint32_t matrix, uint32_t w, uint32_t h) {
         app.sample(e, tb, ts, top);
         [e endEncoding];
         run(cb);
-        expect(which + "two films in a pass, one again in the next", log(), "rgb A, rgb B, clear, draw, draw A, draw B, draw B, pack S", pixels(s, want(b), all));
+        expect(which + "two films in a pass, one again in the next", log(), "rgb A, rgb B, clear, draw, draw A, draw B, draw B, pack S", pixels(s, want(b), all, kind.bytes == 2));
     }
     {   // the frame is written after the command buffer was recorded, but before it is committed
         id<MTLCommandBuffer> cb = [app.queue commandBuffer];
@@ -167,7 +188,7 @@ static void frames(const Kind &kind, uint32_t matrix, uint32_t w, uint32_t h) {
         [e endEncoding];
         a.show(sSeed++);
         run(cb);
-        expect(which + "a frame that comes after recording", log(), "rgb A, clear, draw A, pack S", pixels(s, want(a), all));
+        expect(which + "a frame that comes after recording", log(), "rgb A, clear, draw A, pack S", pixels(s, want(a), all, kind.bytes == 2));
     }
     CFRelease(a.s); CFRelease(b.s); CFRelease(s.s);
 }
@@ -263,6 +284,39 @@ static void rest(void) {
             for (uint32_t y = 16; y < 32; ++y) for (uint32_t x = 0; x < 64; ++x) if (!(s.get(x, y) == s.get(0, 16))) { check(what + ": the rest of the pass", false); y = 32; break; }
             const std::string l = log(), end = "clear, draw, draw A, draw A, pack S";
             expect(what + (turned ? ", other channels" : "") + ": grey", l.size() > end.size() ? l.substr(l.size() - end.size()) : l, end, pixels(s, grey, top));
+        }
+        for (const Kind &k : kKinds) @autoreleasepool {   // Y lies elsewhere in every kind
+            const std::string code{(char)(k.code >> 24), (char)(k.code >> 16), (char)(k.code >> 8), (char)k.code};
+            const Video v = film(64, 32, k, 1, "V"), to = film(64, 32, k, 1, "W");
+            id<MTLTexture> tv = on(app.dev, v), tw = on(app.dev, to);
+            nm_v2_host_test_video_fail = 1;
+            id<MTLCommandBuffer> cb = [app.queue commandBuffer];
+            id<MTLRenderCommandEncoder> e = app.pass(cb, ts, MTLLoadActionClear);
+            app.sample(e, tv, ts, all);
+            [e endEncoding];
+            nm_v2_host_test_video_fail = 0;
+            run(cb);
+            size_t bad = 0;
+            for (uint32_t y = 0; y < 32; ++y) for (uint32_t x = 0; x < 64; ++x) {
+                const float g = unit(v.plane(0) + y * v.row(0) + (k.planes == 1 ? 2 * x + k.second : x * k.bytes), k.bytes);
+                bad += !(s.get(x, y) == codes({{g, g, g, 1}}, false, false));
+            }
+            log();
+            check(code + " without memory for a picture is grey", !bad, std::to_string(bad) + " pixels are wrong");
+            nm_v2_host_test_set_gpu(nullptr);
+            cb = [app.queue commandBuffer];
+            id<MTLBlitCommandEncoder> c = [cb blitCommandEncoder];
+            [c copyFromTexture:tv sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0) sourceSize:MTLSizeMake(64, 32, 1) toTexture:tw destinationSlice:0
+                destinationLevel:0 destinationOrigin:MTLOriginMake(0, 0, 0)];
+            [c endEncoding];
+            run(cb);
+            nm_v2_host_test_set_gpu(gpu);
+            log();
+            bool same = true;
+            for (size_t p = 0; p < k.planes; ++p) for (uint32_t y = 0; y < (p ? v.ch : v.h); ++y) same = same && !memcmp(v.plane(p) + y * v.row(p), to.plane(p) + y * to.row(p), v.bytes(p));
+            check(code + " copied", same);
+            CFRelease(v.s);
+            CFRelease(to.s);
         }
         {   // and the next command buffer is right again
             id<MTLCommandBuffer> cb = [app.queue commandBuffer];
@@ -413,10 +467,12 @@ int main(int argc, char **argv) {
     sKeep = [NSMutableArray array];
     @autoreleasepool {
         app.start();
-        id<MTLFunction> f = nm_v2_host_test_make_reflected_fn(app.dev, "video_planes", MTLFunctionTypeKernel, nullptr, 0, NO);
-        nm_v2_host_test_set_shader(f, nullptr, 0, 0, 7);
-        nm_v2_host_test_set_written_textures(f, 4);
-        nm_v2_host_test_video_pipeline = [app.dev newComputePipelineStateWithFunction:f error:nil];
+        for (int pairs = 0; pairs < 2; ++pairs) {
+            id<MTLFunction> f = nm_v2_host_test_make_reflected_fn(app.dev, pairs ? "video_pairs" : "video_planes", MTLFunctionTypeKernel, nullptr, 0, NO);
+            nm_v2_host_test_set_shader(f, nullptr, 0, 0, pairs ? 5 : 7);
+            nm_v2_host_test_set_written_textures(f, 4);
+            nm_v2_host_test_video_pipeline[pairs] = [app.dev newComputePipelineStateWithFunction:f error:nil];
+        }
         app.here();
         nm_v2_host_test_set_gpu(gpu);
         for (bool wide : {false, true}) {   // the addresses of the other shaders
@@ -451,8 +507,8 @@ int main(int argc, char **argv) {
             expect("switched off: no conversion", log(), "clear, draw, pack S", t && !pictures() ? "" : "a picture was made");
             return sFailed != 0;
         }
-        for (const Kind &k : kKinds) for (uint32_t m : {0u, 1u, 6u, 9u}) @autoreleasepool { frames(k, m, 64, 32); }
-        @autoreleasepool { frames(kKinds[0], 1, 97, 63); }
+        for (const Kind &k : kKinds) for (uint32_t m : {0u, 1u, 9u}) @autoreleasepool { frames(k, m, 64, 32); }
+        for (const Kind &k : kKinds) @autoreleasepool { frames(k, 6, k.planes == 1 ? 98 : 97, 63); }
         rest();
     }
     printf("%d failed\n", sFailed);

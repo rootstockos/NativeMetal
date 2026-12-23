@@ -11738,7 +11738,7 @@ struct NMV2XrUse {
 };
 // Video pictures. Apple's GPUs return RGB for the private formats from 500 on: the range follows the code of the surface ('420v' or '420f'), the matrix
 // its IOSurfaceYCbCrMatrix at the time the texture is made. This GPU would hand out Y, Cb and Cr, and a program that shows them as red, green and blue
-// gets white as salmon and black as dark green. So a compute shader makes an RGB picture from the two planes, before the first pass of a command
+// gets white as salmon and black as dark green. So a compute shader makes an RGB picture from the planes, before the first pass of a command
 // buffer that binds the texture, and that picture is bound instead. It is true for this one command buffer: the next one makes it again, so a new frame
 // in the same surface is always seen, whoever wrote it. The memory goes back to a small pool when the command buffer is done. Not seen: a frame that the
 // same command buffer writes after it has bound the texture for the first time.
@@ -11747,7 +11747,7 @@ struct NMV2XrUse {
 // NATIVE_METAL_VIDEO_RGB=0: Y, Cb and Cr, as before.
 @interface NMV2VideoStore : NSObject {
 @public
-    NMV2Texture *_planes[2];  // Y, and the colors
+    NMV2Texture *_planes[2];  // Y, and the colors; or both in the first one, two bytes per pixel
     NMV2Texture *_own;        // the picture for argument buffers, made when first asked for
     NMV2VideoNumbers _numbers;
     uint32_t _width, _height;
@@ -26433,30 +26433,30 @@ static void nm_v2_video_without(NMV2VideoStore *store, const char *what) {
     nm_v2_oslog_err("video %ux%u: %s", store ? store->_width : 0u, store ? store->_height : 0u, what);
 }
 #if NM_V2_HOST_TEST
-extern "C" { id<MTLComputePipelineState> nm_v2_host_test_video_pipeline = nil; }
+extern "C" { id<MTLComputePipelineState> nm_v2_host_test_video_pipeline[2] = {nil, nil}; }
 extern "C" { uint32_t nm_v2_host_test_video_fail = 0u; }  // 1: no memory for a picture, 2: the shader cannot be recorded
 extern "C" void nm_v2_host_test_video(uint32_t *pictures, uint64_t *bytes) { *pictures = gNmVideoStats.pictures.load(); *bytes = gNmVideoStats.bytes.load(); }
 #endif
-// nil: the shader does not compile, and the textures are what they were before.
-static id<MTLComputePipelineState> nm_v2_video_pipeline(id<MTLDevice> device) {
+// The shader for two planes, and the one for `pairs` of bytes. nil: they do not compile, and the textures are what they were before.
+static id<MTLComputePipelineState> nm_v2_video_pipeline(id<MTLDevice> device, bool pairs) {
 #if NM_V2_HOST_TEST
-    return nm_v2_host_test_video_pipeline;
+    return nm_v2_host_test_video_pipeline[pairs];
 #endif
-    static const char kKey = 0;
+    static const char kKey[2] = {0, 0};
     static NMV2Lock sLock;
     id made = nil;
     NMV2_LOCK_RAW(sLock) {
-        made = objc_getAssociatedObject(device, &kKey);
+        made = objc_getAssociatedObject(device, &kKey[pairs]);
         if (!made) {
             NSError *error = nil;
             dispatch_data_t data = dispatch_data_create(kNMV2Video, sizeof kNMV2Video, nil, DISPATCH_DATA_DESTRUCTOR_DEFAULT);
-            id<MTLFunction> f = [[device newLibraryWithData:data error:&error] newFunctionWithName:@"video_planes"];
+            id<MTLFunction> f = [[device newLibraryWithData:data error:&error] newFunctionWithName:pairs ? @"video_pairs" : @"video_planes"];
             made = f ? [device newComputePipelineStateWithFunction:f error:&error] : nil;
             if (!made) {
-                nm_v2_oslog_err("the shader for video pictures does not compile: %.200s", error.localizedDescription.UTF8String ?: "?");
+                nm_v2_oslog_err("a shader for video pictures does not compile: %.200s", error.localizedDescription.UTF8String ?: "?");
                 made = [NSNull null];
             }
-            objc_setAssociatedObject(device, &kKey, made, OBJC_ASSOCIATION_RETAIN);
+            objc_setAssociatedObject(device, &kKey[pairs], made, OBJC_ASSOCIATION_RETAIN);
         }
     }
     return made == [NSNull null] ? nil : made;
@@ -30508,7 +30508,7 @@ static NSArray<id<MTLComputePipelineState>> *nm_v2_xr_pipelines(id<MTLDevice> de
         NMV2PictureLease *lease = nil;
         if (own) picture = nm_v2_video_own(store);
         else if ((lease = nm_v2_video_lease(_device, store))) picture = lease->_picture;
-        id<MTLComputePipelineState> pipeline = picture ? nm_v2_video_pipeline(_device) : nil;
+        id<MTLComputePipelineState> pipeline = picture ? nm_v2_video_pipeline(_device, !store->_planes[1]) : nil;
         const BOOL aside = _inRenderPass;
         const char *why = !picture ? "no memory for the picture" : !pipeline ? "no shader" : nullptr;
         if (!why && aside && nm_v2_batch_aside(_batch, 0u) != NM_V2_OK) why = "no place before the pass";
@@ -30526,7 +30526,7 @@ static NSArray<id<MTLComputePipelineState>> *nm_v2_xr_pipelines(id<MTLDevice> de
             e->_csBindlessDirty = YES;
             [e setComputePipelineState:pipeline];
             [e setTexture:(id<MTLTexture>)store->_planes[0] atIndex:0];
-            [e setTexture:(id<MTLTexture>)store->_planes[1] atIndex:1];
+            if (store->_planes[1]) [e setTexture:(id<MTLTexture>)store->_planes[1] atIndex:1];
             [e setTexture:(id<MTLTexture>)picture atIndex:2];
             [e setBytes:&store->_numbers length:sizeof store->_numbers atIndex:0];
             [e dispatchThreads:MTLSizeMake(store->_width, store->_height, 1) threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
@@ -30557,8 +30557,9 @@ static NSArray<id<MTLComputePipelineState>> *nm_v2_xr_pipelines(id<MTLDevice> de
     if (own) return picture;
     MTLTextureSwizzleChannels swizzle = tex->_desc.swizzle;
     if (!picture) {
-        const auto grey = [](MTLTextureSwizzle c) {
-            return c == MTLTextureSwizzleAlpha ? MTLTextureSwizzleOne : c == MTLTextureSwizzleZero || c == MTLTextureSwizzleOne ? c : MTLTextureSwizzleRed;
+        const MTLTextureSwizzle y = store->_numbers.second ? MTLTextureSwizzleGreen : MTLTextureSwizzleRed;
+        const auto grey = [y](MTLTextureSwizzle c) {
+            return c == MTLTextureSwizzleAlpha ? MTLTextureSwizzleOne : c == MTLTextureSwizzleZero || c == MTLTextureSwizzleOne ? c : y;
         };
         picture = store->_planes[0];
         swizzle = MTLTextureSwizzleChannelsMake(grey(swizzle.red), grey(swizzle.green), grey(swizzle.blue), grey(swizzle.alpha));
@@ -33094,6 +33095,7 @@ static id<MTLTexture> nm_v2_resolve_blit_plane_texture(id<MTLTexture> tex, MTLBl
     if (!a || !b || s->_desc.pixelFormat != d->_desc.pixelFormat) return NO;
     for (int p = 0; p < 2; ++p) {
         NMV2Texture *x = a->_planes[p], *y = b->_planes[p];
+        if (!x || !y) continue;
         const auto range = [](NSUInteger &o, NSUInteger &t, NSUInteger &n, NSUInteger sw, NSUInteger dw, bool half) {
             const NSUInteger end = half ? (o + n + 1u) / 2u : o + n;
             if (half) { o /= 2u; t /= 2u; }
@@ -42715,10 +42717,21 @@ static NMV2Texture *nm_v2_video_texture(NMV2VideoStore *store, MTLTextureDescrip
     gNmVideoLive.store(true, std::memory_order_release);
     return tex;
 }
-struct NMV2VideoKind { OSType code; uint32_t format, bits; bool full, halfTheRows; };
+// What QuartzCore asks for. Apple's numbers: 500 is 4:2:0 in two planes, 502 is 4:2:2 in two planes, 505 and 506 are the same with 10 bits; 501 and 562 are
+// 4:2:2 in one plane, with Y as the first or the second byte.
+struct NMV2VideoKind { OSType code; uint32_t format, bits; bool full, halfTheRows; uint32_t planes, second; };
 static const NMV2VideoKind kNMV2VideoKinds[] = {
-    {0x34323076u /* 420v */, 500u, 8u, false, true},
-    {0x34323066u /* 420f */, 500u, 8u, true, true},
+    {0x34323076u /* 420v */, 500u, 8u, false, true, 2u, 0u},
+    {0x34323066u /* 420f */, 500u, 8u, true, true, 2u, 0u},
+    {0x78343230u /* x420 */, 505u, 10u, false, true, 2u, 0u},
+    {0x78663230u /* xf20 */, 505u, 10u, true, true, 2u, 0u},
+    {0x34323276u /* 422v */, 502u, 8u, false, false, 2u, 0u},
+    {0x34323266u /* 422f */, 502u, 8u, true, false, 2u, 0u},
+    {0x78343232u /* x422 */, 506u, 10u, false, false, 2u, 0u},
+    {0x78663232u /* xf22 */, 506u, 10u, true, false, 2u, 0u},
+    {0x79757673u /* yuvs */, 501u, 8u, false, false, 1u, 0u},
+    {0x79757666u /* yuvf */, 501u, 8u, true, false, 1u, 0u},
+    {0x32767579u /* 2vuy */, 562u, 8u, false, false, 1u, 1u},
 };
 // A texture that returns RGB from a video surface; nil if this is none, or if the planes cannot be read.
 static NMV2Texture *nm_v2_video_new(id<MTLDevice> device, MTLTextureDescriptor *desc, IOSurfaceRef surface, NSUInteger plane) {
@@ -42727,27 +42740,33 @@ static NMV2Texture *nm_v2_video_new(id<MTLDevice> device, MTLTextureDescriptor *
     const OSType code = IOSurfaceGetPixelFormat(surface);
     const NMV2VideoKind *kind = nullptr;
     for (const NMV2VideoKind &k : kNMV2VideoKinds) if (k.code == code && k.format == format) kind = &k;
-    if (!kind || plane != 0u || desc.textureType != MTLTextureType2D || desc.mipmapLevelCount > 1u || IOSurfaceGetPlaneCount(surface) != 2u) return nil;
+    if (!kind || plane != 0u || desc.textureType != MTLTextureType2D || desc.mipmapLevelCount > 1u) return nil;
+    const size_t planes = IOSurfaceGetPlaneCount(surface);
+    if (std::max<size_t>(planes, 1u) != kind->planes) return nil;
     static int32_t (*const sMatrix)(IOSurfaceRef, int32_t *) = (int32_t (*)(IOSurfaceRef, int32_t *))dlsym(RTLD_DEFAULT, "IOSurfaceGetYCbCrMatrix");
     int32_t matrix = 0;
     if (sMatrix) (void)sMatrix(surface, &matrix);
     const uint32_t w = (uint32_t)desc.width, h = (uint32_t)desc.height;
-    const uint32_t cw = (uint32_t)IOSurfaceGetWidthOfPlane(surface, 1), ch = (uint32_t)IOSurfaceGetHeightOfPlane(surface, 1);
+    const uint32_t cw = kind->planes == 2u ? (uint32_t)IOSurfaceGetWidthOfPlane(surface, 1) : (w + 1u) / 2u;
+    const uint32_t ch = kind->planes == 2u ? (uint32_t)IOSurfaceGetHeightOfPlane(surface, 1) : h;
     NMV2VideoStore *store = [[NMV2VideoStore alloc] init];
     store->_width = w;
     store->_height = h;
-    store->_format = MTLPixelFormatRGBA8Unorm;
+    store->_format = kind->bits == 10u ? MTLPixelFormatRGB10A2Unorm : MTLPixelFormatRGBA8Unorm;
     NMV2Texture *tex = nil;
-    if (cw && ch && nm_v2_video_pipeline(device)) {
+    if (cw && ch && nm_v2_video_pipeline(device, kind->planes == 1u)) {
         store->_numbers = nmv2_video_numbers(matrix, kind->full, kind->bits, cw, ch, kind->halfTheRows);
-        for (NSUInteger p = 0; p < 2u; ++p) {
-            MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:p ? MTLPixelFormatRG8Unorm : MTLPixelFormatR8Unorm
+        store->_numbers.second = kind->second;
+        for (NSUInteger p = 0; p < kind->planes; ++p) {
+            const bool two = p || kind->planes == 1u;
+            const MTLPixelFormat f = kind->bits == 10u ? (two ? MTLPixelFormatRG16Unorm : MTLPixelFormatR16Unorm) : two ? MTLPixelFormatRG8Unorm : MTLPixelFormatR8Unorm;
+            MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:f
                                                                                         width:p ? cw : w height:p ? ch : h mipmapped:NO];
             d.storageMode = desc.storageMode;
             d.usage = MTLTextureUsageShaderRead;
             store->_planes[p] = (NMV2Texture *)[device newTextureWithDescriptor:d iosurface:surface plane:p];
         }
-        if (store->_planes[0] && store->_planes[1]) tex = nm_v2_video_texture(store, desc, surface);
+        if (store->_planes[0] && (store->_planes[1] || kind->planes == 1u)) tex = nm_v2_video_texture(store, desc, surface);
     }
     static std::atomic<uint32_t> sTold;
     const uint32_t bit = 1u << ((uint32_t)(kind - kNMV2VideoKinds) + (tex ? 0u : 16u));
