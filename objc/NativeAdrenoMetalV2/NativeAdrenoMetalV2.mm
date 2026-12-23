@@ -2276,6 +2276,15 @@ struct NMV2DeferredNoCopyDealloc {
 
 static inline BOOL nm_v2_fast_ro_dealloc_enabled(void);
 
+// The completion thread hands over the surfaces (nm_v2_surface_wait), so it must not run the program's code: a deallocator that waits for such a surface,
+// or for a thread that does, would wait for itself. There it runs on a queue of its own, everywhere else at once.
+static thread_local bool tNMV2CompletionThread = false;   // the device's executor, set when it starts
+static char kNMV2CompletionQueueKey = 0;                  // or its queue
+static void nm_v2_run_deallocator(void (^deallocator)(void *, NSUInteger), void *pointer, NSUInteger length) {
+    if (!tNMV2CompletionThread && !dispatch_get_specific(&kNMV2CompletionQueueKey)) return deallocator(pointer, length);
+    static dispatch_queue_t sQueue = dispatch_queue_create("org.blu-sharky.NativeAdrenoMetalV2.deallocators", DISPATCH_QUEUE_SERIAL);
+    dispatch_async(sQueue, ^{ deallocator(pointer, length); });
+}
 @implementation NMV2NoCopyImportRoot
 - (uint32_t)_destroyBoAndRunDeferredDeallocatorsWithDev:(NmV2Device *)dev {
     uint32_t destroyStatus = NM_V2_DESTROY_FREED;
@@ -2320,7 +2329,7 @@ static inline BOOL nm_v2_fast_ro_dealloc_enabled(void);
         } else {
             for (auto &d : toRun) {
                 if (d.block) {
-                    d.block(d.pointer, d.length);
+                    nm_v2_run_deallocator(d.block, d.pointer, d.length);
                     d.block = nil;
                 }
             }
@@ -5233,6 +5242,10 @@ static inline BOOL nm_v2_iosurface_idle_root_expired(NMV2IoSurfaceRoot *r, uint6
             _rtCompletionExecutor = nm_v2_rt_sync::RealtimeExecutor::create(
                 "org.blu-sharky.NativeAdrenoMetalV2.completion", false, QOS_CLASS_USER_INITIATED);
         }
+    }
+    if (nm_v2_surface_wait()) {
+        if (_rtCompletionExecutor) _rtCompletionExecutor->enqueue(^{ tNMV2CompletionThread = true; });
+        else if (_completionQueue) dispatch_queue_set_specific(_completionQueue, &kNMV2CompletionQueueKey, (__bridge void *)self, nullptr);
     }
     _pendingDeferredPresents.store(0u, std::memory_order_relaxed);
     _inFlightScheduledTokens.clear();
@@ -16512,7 +16525,7 @@ static void nm_v2_buffer_register_child_view(NMV2Buffer *buf, uint64_t viewTok) 
                             "skipping host deallocator for %p (%lu bytes) to avoid DMA UAF",
                             hostDestroyStatus, _noCopyPtr, (unsigned long)_noCopyLen);
         } else {
-            _deallocator(_noCopyPtr, _noCopyLen);
+            nm_v2_run_deallocator(_deallocator, _noCopyPtr, _noCopyLen);
         }
         _deallocator = nil;
     }

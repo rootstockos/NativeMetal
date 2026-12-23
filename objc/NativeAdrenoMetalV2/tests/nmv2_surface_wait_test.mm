@@ -20,6 +20,7 @@ extern "C" void nm_v2_host_test_set_shader(id<MTLFunction> fn, const uint8_t sou
 extern "C" void nm_v2_host_test_set_written_textures(id<MTLFunction> fn, uint64_t slots);
 extern "C" NSArray<id<MTLComputePipelineState>> *nm_v2_host_test_xr_pipelines;
 extern "C" void nm_v2_host_test_gpu(int32_t state);   // 1: does not finish, 0: does, below 0: every wait ends with this error
+extern "C" BOOL nm_v2_host_test_texture_backing_info(id<MTLTexture> tex, BOOL *outIsShadow, BOOL *outIsRo, uint64_t *outToken);
 @protocol Submitted
 - (BOOL)commitAndWaitUntilSubmitted;
 @end
@@ -29,7 +30,7 @@ static bool sOn = true;
 static void check(const std::string &what, bool ok) { printf("%s: %s\n", ok ? "PASS" : "FAIL", what.c_str()); sFailed += !ok; }
 static id<MTLDevice> dev;
 static id<MTLCommandQueue> queue;
-static id<MTLTexture> hidden, shown, shownToo, tenBits;
+static id<MTLTexture> hidden, shown, shownToo, tenBits, reader, copied;   // copied: the GPU writes a copy, and the driver brings it into the surface
 static id<MTLBuffer> bytes;
 static id<MTLComputePipelineState> writes;
 
@@ -63,6 +64,19 @@ static void compute(id<MTLCommandBuffer> cb, id<MTLTexture> from, id<MTLTexture>
     [e dispatchThreadgroups:MTLSizeMake(4, 1, 1) threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
     [e endEncoding];
 }
+// Whoever gets a surface to show: here the program's own code, which may ask for something when it does.
+@interface Shower : NSObject <MTLDrawable>
+@property id<MTLTexture> texture;
+@property (copy) dispatch_block_t what;
+@end
+@implementation Shower
+- (CFTimeInterval)presentedTime { return 0; }
+- (NSUInteger)drawableID { return 1; }
+- (void)addPresentedHandler:(MTLDrawablePresentedHandler)block { (void)block; }
+- (void)present { if (self.what) self.what(); }
+- (void)presentAtTime:(CFTimeInterval)t { (void)t; [self present]; }
+- (void)presentAfterMinimumDuration:(CFTimeInterval)t { (void)t; [self present]; }
+@end
 static uint64_t now() { return clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / 1000000ULL; }
 static bool within(int ms, const std::function<bool()> &what) {
     for (const uint64_t end = now() + (uint64_t)ms; now() < end; usleep(500)) if (what()) return true;
@@ -166,27 +180,52 @@ static void more() {
         [cb addScheduledHandler:^(id<MTLCommandBuffer>) { ++*late; }];
         check("a handler added after the end", within(kSoon, [&] { return late->load() == 2; }));
     }
-    @autoreleasepool {   // asked from a handler of the same queue, where the handlers of the second one would run
-        id<MTLCommandBuffer> a = [queue commandBuffer], b = [queue commandBuffer];
+    // Asked from the program's code on the driver's own queues, once for a surface and once for one with a copy, which is only right when the driver has brought it there.
+    for (id<MTLTexture> into in @[ shown, copied ]) for (const char *where : {"a handler", "a present", "a deallocator"}) for (int how = 0; how < 2; ++how) @autoreleasepool {
+        const std::string what = std::string("asked from ") + where + (into == copied ? ", a surface with a copy" : "") + (how ? ", a handler tells" : "");
         dispatch_semaphore_t inside = dispatch_semaphore_create(0), out = dispatch_semaphore_create(0);
+        id<MTLCommandQueue> other = [dev newCommandQueue];
         auto status = std::make_shared<std::atomic<int>>(0);
-        pass(a, hidden); pass(b, shown);
-        [b addScheduledHandler:^(id<MTLCommandBuffer>) {}];
-        [a addCompletedHandler:^(id<MTLCommandBuffer>) {
+        const uint32_t seed = IOSurfaceGetSeed(into.iosurface);
+        auto there = std::make_shared<std::atomic<bool>>(false);
+        __block id<MTLCommandBuffer> b = [other commandBuffer];
+        dispatch_block_t ask = ^{
             nm_v2_host_test_gpu(1);
+            pass(b, into);
+            dispatch_semaphore_t told = dispatch_semaphore_create(0);
+            [b addScheduledHandler:^(id<MTLCommandBuffer>) { dispatch_semaphore_signal(told); }];
             [b commit];
             dispatch_semaphore_signal(inside);
-            [b waitUntilScheduled];
+            if (how) dispatch_semaphore_wait(told, DISPATCH_TIME_FOREVER); else [b waitUntilScheduled];
+            *there = IOSurfaceGetSeed(into.iosurface) != seed;
             *status = (int)b.status;
             dispatch_semaphore_signal(out);
-        }];
-        [a commit];
-        dispatch_semaphore_wait(inside, DISPATCH_TIME_FOREVER);
+        };
+        @autoreleasepool {
+            id<MTLCommandBuffer> a = [queue commandBuffer];
+            pass(a, hidden);
+            if (!strcmp(where, "a handler")) [a addCompletedHandler:^(id<MTLCommandBuffer>) { ask(); }];
+            if (!strcmp(where, "a present")) { Shower *s = [Shower new]; s.what = ask; [a presentDrawable:s]; }
+            if (!strcmp(where, "a deallocator")) {
+                void *own = nullptr;
+                posix_memalign(&own, 16384, 16384);
+                id<MTLBuffer> last = [dev newBufferWithBytesNoCopy:own length:16384 options:MTLResourceStorageModeShared deallocator:^(void *q, NSUInteger) { ask(); free(q); }];
+                id<MTLBlitCommandEncoder> e = [a blitCommandEncoder];
+                [e copyFromBuffer:last sourceOffset:0 toBuffer:bytes destinationOffset:0 size:1024];
+                [e endEncoding];
+            }
+            [a commit];
+        }
+        if (dispatch_semaphore_wait(inside, dispatch_time(DISPATCH_TIME_NOW, kSoon * 1000000LL))) { check(what + ": it is called", false); continue; }
         const bool still = dispatch_semaphore_wait(out, dispatch_time(DISPATCH_TIME_NOW, kStill * 1000000LL)) != 0;
         nm_v2_host_test_gpu(0);
         const bool ends = !still || !dispatch_semaphore_wait(out, dispatch_time(DISPATCH_TIME_NOW, kSoon * 1000000LL));
-        check("asked from a handler of the same queue", still == sOn && ends && *status >= (int)MTLCommandBufferStatusScheduled);
+        check(what + ": waits for the GPU", still == sOn);
+        check(what + ": goes on then", ends && *status >= (int)MTLCommandBufferStatusScheduled);
+        if (!ends) { printf("the program hangs here\n"); exit(1); }
+        if (into == copied && sOn) check(what + ": the picture is in the surface", *there);
         [b waitUntilCompleted];
+        check(what + ": and completes", b.status == MTLCommandBufferStatusCompleted && !b.error);
     }
     @autoreleasepool {   // cut in two by an event in its middle: the surface is in the first half
         id<MTLCommandBuffer> cb = [queue commandBuffer];
@@ -251,6 +290,19 @@ int main() {
         nm_v2_host_test_xr_pipelines = p;
         hidden = texture(false); shown = texture(true); shownToo = texture(true);
         tenBits = texture(true, (MTLPixelFormat)555, 'w30r');
+        {   // a surface that a reading texture already holds: one that is written as well gets a copy
+            IOSurfaceRef s = IOSurfaceCreate((__bridge CFDictionaryRef)@{(id)kIOSurfaceWidth : @256, (id)kIOSurfaceHeight : @64, (id)kIOSurfaceBytesPerElement : @4, (id)kIOSurfaceBytesPerRow : @1024,
+                                                                         (id)kIOSurfacePixelFormat : @((uint32_t)'BGRA')});
+            MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm width:256 height:64 mipmapped:NO];
+            d.storageMode = MTLStorageModeShared;
+            d.usage = MTLTextureUsageShaderRead;
+            reader = [dev newTextureWithDescriptor:d iosurface:s plane:0];
+            d.usage |= MTLTextureUsageRenderTarget;
+            copied = [dev newTextureWithDescriptor:d iosurface:s plane:0];
+            BOOL copy = NO, ro = NO;
+            uint64_t token = 0;
+            if (!copied || !nm_v2_host_test_texture_backing_info(copied, &copy, &ro, &token) || !copy) { printf("FAIL: setup, no copy\n"); return 1; }
+        }
         bytes = [dev newBufferWithLength:65536 options:MTLResourceStorageModeShared];
         id<MTLTexture> view = [shown newTextureViewWithPixelFormat:MTLPixelFormatBGRA8Unorm_sRGB];
         if (!hidden || !shown || !shownToo || !tenBits || !view || !writes) { printf("FAIL: setup\n"); return 1; }
@@ -258,6 +310,7 @@ int main() {
         one("a pass into a view of a surface", true, ^(id<MTLCommandBuffer> cb) { pass(cb, view); });
         one("a pass into a surface, then one that is not", true, ^(id<MTLCommandBuffer> cb) { pass(cb, shown); pass(cb, hidden); });
         one("a pass into a surface with 10 bits", true, ^(id<MTLCommandBuffer> cb) { pass(cb, tenBits); });
+        one("a pass into a surface with a copy", true, ^(id<MTLCommandBuffer> cb) { pass(cb, copied); });
         one("a compute shader writes a surface", true, ^(id<MTLCommandBuffer> cb) { compute(cb, hidden, shown); });
         one("a copy into a surface", true, ^(id<MTLCommandBuffer> cb) { copy(cb, hidden, shown); });
         one("a copy from a surface into another", true, ^(id<MTLCommandBuffer> cb) { copy(cb, shown, shownToo); });
