@@ -485,7 +485,7 @@ int main(int argc, char **argv) {
         setvbuf(stdout, nullptr, _IOLBF, 0);
         setenv("NATIVE_METAL_PREFER_SYSMEM_1X", "1", 1);  // as on iOS; what is drawn in tiles the phone never cuts, and the mock GPU does not know
         const char *mode = getenv("NATIVE_METAL_CUT_PASSES");
-        sMode = mode ? atoi(mode) : 0;
+        sMode = mode ? atoi(mode) : 1;  // on by default
         if (sMode >= 1000) sMode = 1;
         printf("NATIVE_METAL_CUT_PASSES=%s\n", mode ?: "");
         dev = nm_v2_create_host_test_device();

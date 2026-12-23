@@ -4386,9 +4386,9 @@ static void nm_v2_repeat_note(const uint32_t *add) {
     for (uint32_t i = 0; i < kNMV2RepeatCounts && len < (int)sizeof row; ++i) len += snprintf(row + len, sizeof row - (size_t)len, " %s %llu", kNMV2RepeatNames[i], (unsigned long long)out[i]);
     os_log(OS_LOG_DEFAULT, "nmv2 %{public}s", row);
 }
-// NATIVE_METAL_CUT_PASSES=1, in every process but the compositor: a render pass that is drawn directly and was long the last time goes to the GPU
+// NATIVE_METAL_CUT_PASSES, in every process but the compositor and on unless it is 0: a render pass that is drawn directly and was long the last time goes to the GPU
 // in several submissions of about 4.5 ms, so that the screen's work gets in between: the GPU changes rings only there. A number from 1000 on is the
-// wanted length in us. 2: the passes are only measured. 0: off. Without it NATIVE_METAL_CUT_PASSES_DEFAULT decides, and without both it is off.
+// wanted length in us. 2: the passes are only measured. 0: off. Without it NATIVE_METAL_CUT_PASSES_DEFAULT decides, and without both it is on.
 // How long a pass takes the GPU says itself (times after every few draws, nothing waits for them). A pass of a kind it has not seen stays whole.
 enum : uint32_t { kNMV2CutOff = ~0u, kNMV2CutMeasure = 0u };
 static constexpr uint32_t kNMV2MaxCuts = 8u;
@@ -4407,7 +4407,8 @@ static uint32_t nm_v2_cut_part(void) {
             os_log(OS_LOG_DEFAULT, "nmv2 cuts set by %{public}s: %{public}s, us per part %u", name, part == kNMV2CutOff ? "off" : part ? "on" : "only measured", part == kNMV2CutOff ? 0u : part);
             return part;
         }
-        return kNMV2CutOff;
+        os_log(OS_LOG_DEFAULT, "nmv2 cuts on by default");  // once per process; this text also tells such a driver from the older ones
+        return 4500u;
     }();
     return sPart;
 }

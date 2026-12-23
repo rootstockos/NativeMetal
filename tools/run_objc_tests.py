@@ -219,7 +219,7 @@ def main() -> int:
                 for mode in ("0", "2"):  # all drawn, and only counted; without the variable they are left out
                     run(["env", f"NATIVE_METAL_DROP_REPEATS={mode}", str(bin_path)])
             if name == "nmv2_cut_test":
-                for mode in ("1", "2"):  # cut, and only measured
+                for mode in ("0", "2"):  # off, and only measured; without the variable they are cut
                     run(["env", f"NATIVE_METAL_CUT_PASSES={mode}", str(bin_path)])
             run([str(bin_path)])
     return 0
