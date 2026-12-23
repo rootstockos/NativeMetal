@@ -648,6 +648,8 @@ pub struct CommandPlan {
     marked_draws: Vec<usize>,
     /// Between `begin_aside` and `end_aside`: the open pass, its descriptor, and where `ops` ended.
     aside: Option<(u32, Option<u32>, usize)>,
+    /// The passes whose GPU time is to be measured, in their order.
+    watches: Vec<PassWatch>,
     /// Conservative emitter IB budget limits used to ensure planner GMEM fusion never exceeds
     /// `pm4-a740` `IbLimits` (#250.1). Defaults match `IbLimits::default()` (`16384 / 256 / 1024`).
     max_ib_dwords: u32,
@@ -747,6 +749,7 @@ impl CommandPlan {
             ubo_patch_entries: Vec::new(),
             marked_draws: Vec::new(),
             aside: None,
+            watches: Vec::new(),
             max_ib_dwords: 16384,
             max_ib_bo_refs: 256,
             max_ib_relocs: 1024,
@@ -781,6 +784,7 @@ impl CommandPlan {
             ubo_patch_entries: Vec::new(),
             marked_draws: Vec::new(),
             aside: None,
+            watches: Vec::new(),
             max_ib_dwords: 16384,
             max_ib_bo_refs: 256,
             max_ib_relocs: 1024,
@@ -837,6 +841,7 @@ impl CommandPlan {
         self.ubo_patch_entries.clear();
         self.marked_draws.clear();
         self.aside = None;
+        self.watches.clear();
         self.committed = false;
     }
 
@@ -1082,6 +1087,7 @@ impl CommandPlan {
 
         // Merge ops with exhaustive arena/pass_id relocation.
         let ops_bias = self.ops.len();
+        self.watches.extend(other.watches.drain(..).map(|w| PassWatch { pass_id: w.pass_id + pass_bias, ..w }));
         self.ops.reserve(other.ops.len());
         for op in other.ops.drain(..) {
             let shifted = match op {
@@ -2557,6 +2563,136 @@ impl CommandPlan {
         Some(gone.len())
     }
 
+    /// The draws of the pass begun last, with those that were taken out.
+    fn draws_since_begin(&self) -> u32 {
+        let of_pass = self.ops.iter().rev().take_while(|op| !matches!(op, PlannedOp::BeginPass { .. }));
+        of_pass.filter(|op| is_draw_op(op) || matches!(op, PlannedOp::RemovedDraw)).count() as u32
+    }
+
+    /// What there is to know about the open pass before its GPU time is measured or it is cut.
+    pub fn look_at_active_pass(&self) -> Option<PassLook> {
+        use core::hash::{Hash, Hasher};
+        if self.active_pass_id == 0 {
+            return None;
+        }
+        let desc = &self.arenas.pass_descs[self.active_pass_desc? as usize];
+        let pid = self.active_pass_id;
+        let array_len = self.ops.iter().rev().find_map(|op| match *op {
+            PlannedOp::BeginPass { pass_id, array_len, .. } if pass_id == pid => Some(array_len),
+            _ => None,
+        })?;
+        let mut h = crate::FxHasher::default();
+        (desc.render_width, desc.render_height, desc.sample_count, desc.stencil_flags, array_len).hash(&mut h);
+        for a in desc.color_attachments.iter().chain(&desc.depth_stencil_attachment) {
+            (a.texture.id != 0, a.resolve_texture.is_some(), a.load_action as u32, a.store_action as u32).hash(&mut h);
+        }
+        desc.depth_stencil_attachment.is_some().hash(&mut h);
+        Some(PassLook {
+            kind: h.finish(),
+            pixels: u64::from(desc.render_width) * u64::from(desc.render_height),
+            // Both halves have to find in memory everything the pass has: no samples to resolve, no other planes, nothing being counted.
+            may_cut: desc.sample_count <= 1
+                && array_len <= 1
+                && desc.color_attachments.iter().all(|a| a.resolve_texture.is_none())
+                && self.oq_scratch.is_none()
+                && self.aside.is_none()
+                && !self.committed
+                && !self.pass_visibility.iter().any(|&(p, _, _)| p == pid)
+                && pass_separate_stencil_for(&self.pass_separate_stencil, pid).is_none(),
+        })
+    }
+
+    /// Asks for the GPU time of the open pass.
+    pub fn watch_active_pass(&mut self, kind: u64) {
+        if self.active_pass_id != 0 && self.watches.last().is_none_or(|w| w.pass_id != self.active_pass_id) {
+            self.watches.push(PassWatch { pass_id: self.active_pass_id, kind, first_draw: 0, draws: 0, goes_on: false });
+        }
+    }
+
+    pub fn take_watches(&mut self) -> Vec<PassWatch> {
+        core::mem::take(&mut self.watches)
+    }
+
+    /// Ends the open pass here and goes on with it in `next`, an empty plan that is to be submitted right after this one. This half
+    /// keeps everything in memory, the other one loads it and does at the end what the pass was to do. None of the state set so far
+    /// is in `next`: whoever records has to set all of it again. Changes nothing if the pass cannot be cut.
+    pub fn cut_active_pass(&mut self, next: &mut Self) -> Result<(), PlanError> {
+        use native_metal_schema::attachment_flags as af;
+        if !self.look_at_active_pass().is_some_and(|l| l.may_cut) {
+            return Err(EmitStatus::UnsupportedFeature.into());
+        }
+        if !next.is_empty() || next.committed {
+            return Err(EmitStatus::InvalidArgument.into());
+        }
+        let pid = self.active_pass_id;
+        let begin = self.ops.iter().rev().find_map(|op| match *op {
+            PlannedOp::BeginPass { unsplittable, array_len, .. } => Some((unsplittable, array_len)),
+            _ => None,
+        });
+        let (Some((unsplittable, array_len)), Some(at)) = (begin, self.active_pass_desc) else {
+            return Err(PlanError::PassNotOpen);
+        };
+        let first = &mut self.arenas.pass_descs[at as usize];
+        let mut second = first.clone();
+        // It is only cut because it is drawn directly. A half with fewer draws must not go to tiles for that.
+        first.render_mode = RenderMode::Sysmem;
+        second.render_mode = RenderMode::Sysmem;
+        for a in first.color_attachments.iter_mut().chain(&mut first.depth_stencil_attachment).filter(|a| a.texture.id != 0) {
+            a.store_action = StoreAction::Store;
+        }
+        for a in second.color_attachments.iter_mut().chain(&mut second.depth_stencil_attachment).filter(|a| a.texture.id != 0) {
+            a.load_action = LoadAction::Load;
+        }
+        if first.stencil_flags & af::HAS_STENCIL_ACTIONS != 0 {
+            let set = |flags: u32, mask: u32, shift: u32, to: u32| (flags & !(mask << shift)) | ((to & mask) << shift);
+            first.stencil_flags = set(first.stencil_flags, af::STENCIL_STORE_MASK, af::STENCIL_STORE_SHIFT, StoreAction::Store as u32);
+            second.stencil_flags = set(second.stencil_flags, af::STENCIL_LOAD_MASK, af::STENCIL_LOAD_SHIFT, LoadAction::Load as u32);
+        }
+        next.begin_render_pass_with_desc_array_len(second, unsplittable, array_len)?;
+        if let Some(uses) = self.pass_use_resources.get(&pid) {
+            for &(token, access) in uses {
+                next.use_resource(token, access);
+            }
+        }
+        self.end_render_pass()?;
+        if let Some(w) = self.watches.last_mut().filter(|w| w.pass_id == pid) {
+            w.goes_on = true;
+            next.watches.push(PassWatch { pass_id: next.active_pass_id, kind: w.kind, first_draw: w.first_draw + w.draws, draws: 0, goes_on: false });
+        }
+        Ok(())
+    }
+
+    /// Moves the open pass, in which nothing was recorded yet, to `next` as it is. For a cut between two passes.
+    pub fn move_fresh_pass(&mut self, next: &mut Self) -> Result<(), PlanError> {
+        let pid = self.active_pass_id;
+        if !self.look_at_active_pass().is_some_and(|l| l.may_cut) || self.pass_use_resources.contains_key(&pid) {
+            return Err(EmitStatus::UnsupportedFeature.into());
+        }
+        let Some(&PlannedOp::BeginPass { pass_id, unsplittable, desc: Some(at), array_len }) = self.ops.last() else {
+            return Err(EmitStatus::UnsupportedFeature.into());
+        };
+        if pass_id != pid || at as usize + 1 != self.arenas.pass_descs.len() || !next.is_empty() || next.committed {
+            return Err(EmitStatus::InvalidArgument.into());
+        }
+        next.begin_render_pass_with_desc_array_len(self.arenas.pass_descs[at as usize].clone(), unsplittable, array_len)?;
+        self.ops.pop();
+        self.arenas.pass_descs.pop();
+        self.active_pass_id = 0;
+        self.active_pass_desc = None;
+        if self.watches.last().is_some_and(|w| w.pass_id == pid) {
+            let w = self.watches.pop().expect("just seen");
+            next.watches.push(PassWatch { pass_id: next.active_pass_id, ..w });
+        }
+        Ok(())
+    }
+
+    /// Adds the leases of `other` to this plan's: the halves of a command buffer keep alive what the whole one would have.
+    pub fn lease_like(&mut self, other: &Self) {
+        for (token, access) in other.explicit_leases.iter() {
+            self.explicit_leases.add(token, access);
+        }
+    }
+
     /// For tests: ends the open pass and goes on in a new one with the same targets.
     pub fn split_active_pass(&mut self) -> Result<u32, PlanError> {
         let Some(at) = self.active_pass_desc else {
@@ -2835,6 +2971,10 @@ impl CommandPlan {
         }
         let pid = self.active_pass_id;
         self.active_pass_id = 0;
+        if self.watches.last().is_some_and(|w| w.pass_id == pid) {
+            let draws = self.draws_since_begin();
+            self.watches.last_mut().expect("just seen").draws = draws;
+        }
         self.ops.push(PlannedOp::EndPass { pass_id: pid });
         Ok(())
     }
@@ -10193,6 +10333,27 @@ fn is_draw_op(op: &PlannedOp) -> bool {
     )
 }
 
+/// A render pass, or a part of one, whose GPU time is to be measured.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PassWatch {
+    pub pass_id: u32,
+    pub kind: u64,
+    /// How many draws the parts before this one have.
+    pub first_draw: u32,
+    /// Its own, with those taken out. Known when it has ended.
+    pub draws: u32,
+    /// The pass goes on in the plan after this one.
+    pub goes_on: bool,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct PassLook {
+    /// The same for passes with the same size, targets and actions.
+    pub kind: u64,
+    pub pixels: u64,
+    pub may_cut: bool,
+}
+
 /// A render-pass attachment as seen by the GMEM decision.
 #[derive(Debug)]
 struct PassGmemAttachment {
@@ -11845,7 +12006,7 @@ mod deferred_store_action_tests {
         ResourceKind, ADRENO740_VA_START,
     };
 
-    fn make_tex_desc(
+    pub(super) fn make_tex_desc(
         id: u64,
         va: u64,
         size: u64,
@@ -11880,7 +12041,7 @@ mod deferred_store_action_tests {
         }
     }
 
-    fn extract_begin_pass_payload(batch_bytes: &[u8]) -> NmRenderPassBeginPayload {
+    pub(super) fn extract_begin_pass_payload(batch_bytes: &[u8]) -> NmRenderPassBeginPayload {
         let hdr = validate_command_batch(batch_bytes, 1).expect("valid batch");
         let cmds_off = hdr.commands_offset as usize;
         let rec_size = core::mem::size_of::<NmCommandRecord>();
@@ -13167,6 +13328,129 @@ mod occlusion_query_tests {
         plan.begin_render_pass(false).unwrap();
         assert!(plan.end_aside().is_err());
         assert_eq!(plan.active_pass_id(), pass);
+    }
+
+    fn cut_test_pass(color: NmResourceToken, depth: NmResourceToken) -> RenderPassDescriptor {
+        let att = |texture, store_action| RenderPassAttachment { texture, resolve_texture: None, load_action: LoadAction::Clear, store_action, clear_value: [0; 4] };
+        RenderPassDescriptor {
+            color_attachments: vec![att(color, StoreAction::Store)],
+            depth_stencil_attachment: Some(att(depth, StoreAction::DontCare)),
+            render_width: 256,
+            render_height: 256,
+            sample_count: 1,
+            render_mode: RenderMode::Gmem,
+            stencil_clear_value: 7,
+            stencil_flags: native_metal_schema::attachment_flags::HAS_STENCIL_ACTIONS
+                | (LoadAction::Clear as u32) << native_metal_schema::attachment_flags::STENCIL_LOAD_SHIFT
+                | (StoreAction::DontCare as u32) << native_metal_schema::attachment_flags::STENCIL_STORE_SHIFT,
+        }
+    }
+    fn cut_test_targets(reg: &mut ResourceRegistry) -> [NmResourceToken; 2] {
+        let tiled = crate::layout::compute_tiled63_layout(256, 256, PixelFormat::Depth32FloatStencil8 as u16, 1, 1).unwrap();
+        let of = [
+            (20, PixelFormat::Bgra8Unorm, ImageLayout::Linear, 256 * 1024, 1024),
+            (21, PixelFormat::Depth32FloatStencil8, ImageLayout::Tiled6_3, tiled.total_bo_bytes, tiled.pixel_pitch),
+        ];
+        of.map(|(id, format, layout, bytes, stride)| {
+            let d = super::deferred_store_action_tests::make_tex_desc(id, ADRENO740_VA_START + id * 0x10_0000, bytes, format, layout, 256, 256, stride);
+            reg.register_resource(d, None, None).unwrap()
+        })
+    }
+
+    #[test]
+    fn a_cut_pass_goes_on_where_it_was() {
+        let mut reg = ResourceRegistry::new(1, MemoryLimits::default());
+        let [color, depth] = cut_test_targets(&mut reg);
+        let read = reg_buf(&mut reg, 10, 4096);
+        let mut one = CommandPlan::new(80, BackendKind::XnuAdreno, 0, 0);
+        let mut two = CommandPlan::new(81, BackendKind::XnuAdreno, 0, 0);
+        one.begin_render_pass_with_desc(cut_test_pass(color, depth), true).unwrap();
+        let look = one.look_at_active_pass().unwrap();
+        assert!(look.may_cut && look.pixels == 256 * 256);
+        one.watch_active_pass(5);
+        one.use_resource(read, ACCESS_READ);
+        for n in 0..3 {
+            one.draw_primitives(PrimitiveType::TriangleList, n, 3, 1, 0).unwrap();
+        }
+        let number = one.mark_last_draw().unwrap().0;
+        one.cut_active_pass(&mut two).unwrap();
+        assert!(one.active_pass_id() == 0 && two.active_pass_id() != 0);
+        two.draw_primitives(PrimitiveType::TriangleList, 3, 3, 1, 0).unwrap();
+        two.set_color_store_action(0, StoreAction::DontCare, None).unwrap(); // said late: the last part's
+        two.end_render_pass().unwrap();
+        assert_eq!(one.remove_marked_draws(&[number]), Some(1)); // it still counts, in the GPU's order
+
+        let (a, b) = (&one.arenas.pass_descs[0], &two.arenas.pass_descs[0]);
+        let actions = |d: &RenderPassDescriptor| {
+            let z = d.depth_stencil_attachment.as_ref().unwrap();
+            let s = |shift, mask| d.stencil_flags >> shift & mask;
+            [
+                (d.color_attachments[0].load_action as u32, d.color_attachments[0].store_action as u32),
+                (z.load_action as u32, z.store_action as u32),
+                (s(native_metal_schema::attachment_flags::STENCIL_LOAD_SHIFT, native_metal_schema::attachment_flags::STENCIL_LOAD_MASK), s(native_metal_schema::attachment_flags::STENCIL_STORE_SHIFT, native_metal_schema::attachment_flags::STENCIL_STORE_MASK)),
+            ]
+        };
+        let (clear, load, store, drop) = (LoadAction::Clear as u32, LoadAction::Load as u32, StoreAction::Store as u32, StoreAction::DontCare as u32);
+        assert_eq!(actions(a), [(clear, store); 3]);
+        assert_eq!(actions(b), [(load, drop); 3]);
+        assert!(matches!((a.render_mode, b.render_mode), (RenderMode::Sysmem, RenderMode::Sysmem)));
+        let (wa, wb) = (one.take_watches(), two.take_watches());
+        assert_eq!((wa.len(), wa[0].kind, wa[0].first_draw, wa[0].draws, wa[0].goes_on), (1, 5, 0, 3, true));
+        assert_eq!((wb.len(), wb[0].kind, wb[0].first_draw, wb[0].draws, wb[0].goes_on), (1, 5, 3, 1, false));
+        for plan in [one, two] {
+            let mut cache = CacheOwnershipTracker::default();
+            let frozen = plan.freeze_to_batch(&reg, &mut cache, 1).unwrap();
+            assert_eq!(super::deferred_store_action_tests::extract_begin_pass_payload(&frozen.batch_bytes).render_mode, RenderMode::Sysmem as u32);
+            assert!(frozen.leases.iter().any(|(t, _)| t == read)); // the second one's too: the pass said it uses it
+        }
+    }
+
+    #[test]
+    fn what_cannot_be_cut_is_left_as_it_is() {
+        let mut reg = ResourceRegistry::new(1, MemoryLimits::default());
+        let [color, depth] = cut_test_targets(&mut reg);
+        let buf = reg_buf(&mut reg, 10, 4096);
+        let stays = |what: &str, array: u32, change: &dyn Fn(&mut RenderPassDescriptor), then: &dyn Fn(&mut CommandPlan, &mut CommandPlan)| {
+            let mut one = CommandPlan::new(82, BackendKind::XnuAdreno, 0, 0);
+            let mut two = CommandPlan::new(83, BackendKind::XnuAdreno, 0, 0);
+            let mut d = cut_test_pass(color, depth);
+            change(&mut d);
+            one.begin_render_pass_with_desc_array_len(d, true, array).unwrap();
+            one.draw_primitives(PrimitiveType::TriangleList, 0, 3, 1, 0).unwrap();
+            then(&mut one, &mut two);
+            let before = (format!("{:?}", one.ops), format!("{:?}", one.arenas.pass_descs), one.active_pass_id(), two.op_count());
+            assert!(one.cut_active_pass(&mut two).is_err(), "{what}");
+            assert!(one.move_fresh_pass(&mut two).is_err(), "{what}");
+            assert_eq!(before, (format!("{:?}", one.ops), format!("{:?}", one.arenas.pass_descs), one.active_pass_id(), two.op_count()), "{what}");
+        };
+        stays("several samples", 0, &|d| d.sample_count = 4, &|_, _| {});
+        stays("layers", 2, &|_| {}, &|_, _| {});
+        stays("resolved", 0, &|d| d.color_attachments[0].resolve_texture = Some(color), &|_, _| {});
+        stays("the next plan is in use", 0, &|_| {}, &|_, two| two.blit_copy_buffer(buf, 0, buf, 64, 16));
+        stays("something is put before the pass", 0, &|_| {}, &|one, _| one.begin_aside().unwrap());
+        stays("no pass is open", 0, &|_| {}, &|one, _| one.end_render_pass().unwrap());
+    }
+
+    #[test]
+    fn a_pass_without_draws_moves_to_the_next_plan() {
+        let mut reg = ResourceRegistry::new(1, MemoryLimits::default());
+        let [color, depth] = cut_test_targets(&mut reg);
+        let buf = reg_buf(&mut reg, 10, 4096);
+        let mut one = CommandPlan::new(84, BackendKind::XnuAdreno, 0, 0);
+        let mut two = CommandPlan::new(85, BackendKind::XnuAdreno, 0, 0);
+        one.blit_copy_buffer(buf, 0, buf, 64, 16);
+        let before = format!("{:?}", one.ops);
+        one.begin_render_pass_with_desc(cut_test_pass(color, depth), true).unwrap();
+        one.watch_active_pass(9);
+        one.move_fresh_pass(&mut two).unwrap();
+        assert_eq!((format!("{:?}", one.ops), one.active_pass_id(), one.arenas.pass_descs.len(), one.take_watches().len()), (before, 0, 0, 0));
+        assert_eq!(format!("{:?}", two.arenas.pass_descs[0]), format!("{:?}", cut_test_pass(color, depth)));
+        two.draw_primitives(PrimitiveType::TriangleList, 0, 3, 1, 0).unwrap();
+        two.end_render_pass().unwrap();
+        assert_eq!(two.take_watches().iter().map(|w| (w.kind, w.first_draw, w.draws, w.goes_on)).collect::<Vec<_>>(), [(9, 0, 1, false)]);
+        // The first part keeps alive what only the second one uses, and the other way round.
+        one.lease_like(&two);
+        assert!(one.lease_tokens().any(|t| t.id == color.id));
     }
 
     #[test]

@@ -332,6 +332,174 @@ unsafe extern "C" {
         max_probes: u32,
         out_saw_candidate: *mut u32,
     ) -> u32;
+    fn nm_pm4_a740_pass_samples_arm(passes: *const NmPm4PassSamples, count: u32, ts_va: u64);
+    fn nm_pm4_a740_pass_samples_take(out: *mut NmPm4PassSamples, max_passes: u32) -> u32;
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+struct NmPm4PassSamples {
+    pass_id: u32,
+    stride: u32,
+    first_slot: u32,
+    max_slots: u32,
+    drawn: u32,
+    written: u32,
+}
+
+/// The GPU's times in passes, see `metal_plan::PassCosts`. Each commit that has some takes a block of the buffer until the GPU is done.
+const SAMPLE_BLOCKS: u32 = 32;
+const SAMPLE_PASSES: u32 = 8;
+const SAMPLE_SLOTS: u32 = 64;
+#[allow(dead_code)]
+const SAMPLE_BYTES: u64 = 8 * (SAMPLE_BLOCKS * SAMPLE_PASSES * SAMPLE_SLOTS) as u64;
+
+#[derive(Default)]
+struct PassSampler {
+    /// Address space generation, token, GPU address, CPU address.
+    bo: Option<(u64, NmResourceToken, u64, usize)>,
+    /// Fence, block, and what was asked for with what the emitter wrote.
+    pending: std::collections::VecDeque<(u64, u32, Vec<(metal_plan::PassWatch, NmPm4PassSamples)>)>,
+}
+
+/// Reads what the GPU has written by now, and says where the next times can go.
+#[cfg(all(any(target_os = "macos", target_os = "ios"), not(test), not(feature = "host-mock")))]
+fn sampler_buffer(d: &NmV2Device, g: &mut DeviceInner, as_gen: u64) -> Option<u64> {
+    let bo = match g.pass_sampler.bo {
+        Some(bo) if bo.0 == as_gen => Some(bo),
+        _ => None,
+    };
+    let done = d.retired_fence.load(Ordering::Acquire).max(g.last_completed_fence);
+    let mut seen = false;
+    while g.pass_sampler.pending.front().is_some_and(|p| bo.is_none() || p.0 <= done) {
+        let (_, block, passes) = g.pass_sampler.pending.pop_front()?;
+        if let Some((_, tok, _, cpu)) = bo {
+            if !seen {
+                let _ = g.backend.make_cpu_visible(tok);
+                seen = true;
+            }
+            let ticks = unsafe { core::slice::from_raw_parts(cpu as *const u64, SAMPLE_BYTES as usize / 8) };
+            for (watch, s) in &passes {
+                learn_pass(d, watch, sample_curve(watch, s, ticks));
+            }
+        }
+        d.sample_blocks.fetch_and(!(1 << block), Ordering::Release);
+    }
+    if let Some((_, _, va, _)) = bo {
+        return Some(va);
+    }
+    if let Some((_, old, _, _)) = g.pass_sampler.bo.take() {
+        let _ = g.backend.free_bo(old);
+    }
+    let desc = g.backend.allocate_or_import(&ResourceAllocRequest {
+        kind: ResourceKind::Buffer as u16,
+        size_bytes: SAMPLE_BYTES,
+        align_bytes: 4096,
+        layout: ImageLayout::Linear as u16,
+        pixel_format: 0,
+        width: SAMPLE_BYTES as u32,
+        height: 1,
+        stride_bytes: SAMPLE_BYTES as u32,
+        visibility: NmVisibilityContract {
+            coherency_mode: CoherencyMode::OwnedCoherent as u32,
+            cpu_access_mask: 3,
+            gpu_access_mask: 3,
+            capability_flags: 0,
+        },
+        external_handle: None,
+    });
+    let desc = desc.ok()?;
+    match g.backend.bo_cpu_ptr(desc.token) {
+        Some((ptr, len)) if !ptr.is_null() && len >= SAMPLE_BYTES as usize => {
+            unsafe { core::ptr::write_bytes(ptr, 0, SAMPLE_BYTES as usize) };
+            let _ = g.backend.make_gpu_visible(desc.token);
+            g.pass_sampler.bo = Some((as_gen, desc.token, desc.gpu_addr.va, ptr as usize));
+            Some(desc.gpu_addr.va)
+        }
+        _ => {
+            let _ = g.backend.free_bo(desc.token);
+            None
+        }
+    }
+}
+
+fn learn_pass(d: &NmV2Device, watch: &metal_plan::PassWatch, curve: Option<Vec<(u32, f32)>>) {
+    let Some(curve) = curve else {
+        d.cut_stats.unsampled.fetch_add(1, Ordering::Relaxed);
+        return;
+    };
+    if let Ok(mut costs) = d.pass_costs.lock() {
+        costs.add(watch, &curve);
+        d.cut_stats.measured.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+/// A block that is given back if the commit does not get as far as the GPU.
+#[allow(dead_code)]
+struct SampleBlock<'a> {
+    used: &'a AtomicU32,
+    at: Option<u32>,
+}
+impl<'a> SampleBlock<'a> {
+    #[cfg(all(any(target_os = "macos", target_os = "ios"), not(test), not(feature = "host-mock")))]
+    fn reserve(used: &'a AtomicU32) -> Self {
+        let got = used.fetch_update(Ordering::AcqRel, Ordering::Relaxed, |u| (u != u32::MAX).then(|| u | (u + 1)));
+        Self { used, at: got.ok().map(|u| (!u).trailing_zeros()) }
+    }
+}
+impl Drop for SampleBlock<'_> {
+    fn drop(&mut self) {
+        if let Some(at) = self.at {
+            self.used.fetch_and(!(1 << at), Ordering::Release);
+        }
+    }
+}
+
+fn sample_requests(watches: &[metal_plan::PassWatch], block: u32) -> Vec<NmPm4PassSamples> {
+    let first = block * SAMPLE_PASSES * SAMPLE_SLOTS;
+    let mut out = Vec::with_capacity(watches.len());
+    for (i, w) in watches.iter().take(SAMPLE_PASSES as usize).enumerate() {
+        out.push(NmPm4PassSamples {
+            pass_id: w.pass_id,
+            stride: w.draws.div_ceil(SAMPLE_SLOTS - 2).max(8),
+            first_slot: first + i as u32 * SAMPLE_SLOTS,
+            max_slots: SAMPLE_SLOTS,
+            drawn: 0,
+            written: 0,
+        });
+    }
+    out
+}
+
+/// What the GPU wrote for one pass, as (draws, µs since it began). None: it was not drawn directly, or is not the pass that was asked for.
+fn sample_curve(watch: &metal_plan::PassWatch, s: &NmPm4PassSamples, ticks: &[u64]) -> Option<Vec<(u32, f32)>> {
+    if s.written < 2 || s.drawn != watch.draws || s.drawn == 0 {
+        return None;
+    }
+    let t = ticks.get(s.first_slot as usize..(s.first_slot + s.written) as usize)?;
+    let mut out = Vec::with_capacity(t.len());
+    for (i, &now) in t.iter().enumerate().skip(1) {
+        let draws = if i + 1 == t.len() { s.drawn } else { i as u32 * s.stride };
+        if out.last().is_some_and(|&(d, _)| d == draws) {
+            out.pop(); // the last sample after a draw, and then the end of the pass
+        }
+        out.push((draws, now.checked_sub(t[0])? as f32 / 19.2));
+    }
+    Some(out)
+}
+
+/// For `nm_v2_cut_stats`, in its order.
+#[derive(Default)]
+struct CutStats {
+    measured: AtomicU64,
+    long: AtomicU64,
+    cut: AtomicU64,
+    cuts: AtomicU64,
+    refused: AtomicU64,
+    cut_ns: AtomicU64,
+    commits: AtomicU64,
+    commit_ns: AtomicU64,
+    unsampled: AtomicU64,
 }
 
 #[repr(C)]
@@ -611,6 +779,7 @@ struct DeviceInner {
     profile_ts_bo: Option<(u64, NmResourceToken, u64, usize, u64)>,
     /// Non-blocking hardware-timestamp-guided GMEM promoter for large LINEAR FB-fetch passes.
     linear_fb_adapt: LinearFbAdaptTracker,
+    pass_sampler: PassSampler,
     /// Freed BO `(va, size_bytes)` ranges pending cross-pass LRZ slot invalidation in Phase 2.
     pending_lrz_invalidations: Vec<(u64, u64)>,
     /// Bounded diagnostic detail string for the most recent failed FFI call on this device.
@@ -819,6 +988,9 @@ impl Drop for DeviceInner {
             let _ = self.backend.free_bo(tok);
         }
         if let Some((_, tok, _, _)) = self.linear_fb_adapt.probe_bo.take() {
+            let _ = self.backend.free_bo(tok);
+        }
+        if let Some((_, tok, _, _)) = self.pass_sampler.bo.take() {
             let _ = self.backend.free_bo(tok);
         }
     }
@@ -1311,6 +1483,12 @@ pub struct NmV2Device {
     retired_fence: Arc<AtomicU64>,
     /// Relaxed mirror of `DeviceInner::telemetry.submit_count` for unlocked profiler trigger checks.
     submit_seq_atomic: AtomicU64,
+    /// What passes cost, for cutting long ones. Leaf lock.
+    pass_costs: Mutex<metal_plan::PassCosts>,
+    cut_stats: CutStats,
+    /// The blocks of `PassSampler::bo` in use, one bit each.
+    #[allow(dead_code)]
+    sample_blocks: AtomicU32,
     /// Monotonic Bloom filters for 0-lock negative checks on `is_[self_]gpu_dirty` and UBO staging.
     gpu_dirty_filter: Arc<AtomicBloom128K>,
     view_alias_filter: Arc<AtomicBloom128K>,
@@ -1775,9 +1953,20 @@ impl NmV2Device {
 pub struct NmV2CommandBatch {
     owner_device_id: u64,
     plan: FastMutex<CommandPlan>,
+    /// What is submitted before `plan`, in a command buffer with a long pass. Lock order: `DeviceInner`, `cut`, `plan`.
+    cut: FastMutex<BatchCut>,
     /// The GPU priorities of the queue committing this batch (MTLGPUPriority: foreground | background << 8),
     /// `NO_BATCH_PRIORITY` when none was given (the connection keeps what it was last told).
     priority: AtomicU32,
+}
+
+#[derive(Default)]
+struct BatchCut {
+    parts: Vec<CommandPlan>,
+    /// How many passes of each kind there were already.
+    kinds: Vec<(u64, u32)>,
+    /// µs of the measured passes since the last cut.
+    since: f32,
 }
 
 const NO_BATCH_PRIORITY: u32 = u32::MAX;
@@ -1838,6 +2027,9 @@ fn device_create_with_backend(backend: XnuAdrenoBackend<ActiveTransport>) -> *mu
         submitted_fence: AtomicU64::new(0),
         retired_fence: Arc::clone(&retired_fence),
         submit_seq_atomic: AtomicU64::new(0),
+        pass_costs: Mutex::default(),
+        cut_stats: CutStats::default(),
+        sample_blocks: AtomicU32::new(0),
         gpu_dirty_filter: Arc::clone(&gpu_dirty_filter),
         view_alias_filter: Arc::clone(&view_alias_filter),
         batch_write_filter: Arc::clone(&batch_write_filter),
@@ -1896,6 +2088,7 @@ fn device_create_with_backend(backend: XnuAdrenoBackend<ActiveTransport>) -> *mu
             pending_vsc_bo_frees: Vec::new(),
             profile_ts_bo: None,
             linear_fb_adapt: LinearFbAdaptTracker::default(),
+            pass_sampler: PassSampler::default(),
             pending_lrz_invalidations: Vec::new(),
             last_error: String::new(),
             pools,
@@ -2246,17 +2439,19 @@ pub extern "C" fn nm_v2_batch_import_roots(
         // ~93% of non-present batches that never touched an imported root BO or view. Drop `b.plan`
         // before locking `d.inner` on a hit to strictly preserve `d.inner -> b.plan` lock ordering.
         {
+            let Ok(c) = b.cut.lock() else { return u32::MAX; };
             let Ok(p) = b.plan.lock() else { return u32::MAX; };
-            if !p.may_have_imported() {
+            if !p.may_have_imported() && !c.parts.iter().any(CommandPlan::may_have_imported) {
                 return 0;
             }
         }
         let Ok(g) = d.inner.lock() else { return u32::MAX; };
         if !g.backend.has_imported_bos() { return 0; }
+        let Ok(c) = b.cut.lock() else { return u32::MAX; };
         let Ok(p) = b.plan.lock() else { return u32::MAX; };
         let has_imp_views = !g.imported_view_ids.is_empty();
         let mut n = 0usize;
-        for tok in p.lease_tokens() {
+        for tok in p.lease_tokens().chain(c.parts.iter().flat_map(CommandPlan::lease_tokens)) {
             if (tok.id & VIEW_TOKEN_TAG) != 0 && (!has_imp_views || !g.imported_view_ids.contains(&tok.id)) {
                 continue;
             }
@@ -5248,6 +5443,7 @@ pub extern "C" fn nm_v2_batch_create(
         let batch = Box::new(NmV2CommandBatch {
             owner_device_id: d.device_id,
             plan: FastMutex::new(plan),
+            cut: FastMutex::new(BatchCut::default()),
             priority: AtomicU32::new(NO_BATCH_PRIORITY),
         });
         unsafe {
@@ -5275,11 +5471,14 @@ pub extern "C" fn nm_v2_batch_op_count(batch: *const NmV2CommandBatch) -> u32 {
         return 0;
     }
     let b = unsafe { &*batch };
-    match b.plan.lock() {
-        Ok(p) => p.op_count().min(u32::MAX as usize) as u32,
-        Err(_) => 0,
-    }
+    let Ok(c) = b.cut.lock() else { return 0 };
+    let Ok(p) = b.plan.lock() else { return 0 };
+    let ops = p.op_count() + c.parts.iter().map(CommandPlan::op_count).sum::<usize>();
+    ops.min(u32::MAX as usize) as u32
 }
+
+/// The number and the pass of a draw say in their upper bits which part of a cut command buffer it is in.
+const DRAW_PART_SHIFT: u32 = 26;
 
 /// Names the draw recorded last: `*pass` is its render pass, and the number goes to `nm_v2_batch_remove_draws`. -1: there is none.
 /// # Safety
@@ -5290,13 +5489,17 @@ pub unsafe extern "C" fn nm_v2_batch_mark_draw(batch: *mut NmV2CommandBatch, pas
         return -1;
     }
     let b = unsafe { &*batch };
+    let Ok(c) = b.cut.lock() else {
+        return -1;
+    };
     let Ok(mut p) = b.plan.lock() else {
         return -1;
     };
+    let part = c.parts.len() as u32;
     match p.mark_last_draw() {
-        Some((number, pass_id)) if number <= i32::MAX as u32 => {
-            unsafe { *pass = pass_id };
-            number as i32
+        Some((number, pass_id)) if (number | pass_id) >> DRAW_PART_SHIFT == 0 && part < 1 << (31 - DRAW_PART_SHIFT) => {
+            unsafe { *pass = pass_id | part << DRAW_PART_SHIFT };
+            (number | part << DRAW_PART_SHIFT) as i32
         }
         _ => -1,
     }
@@ -5312,13 +5515,28 @@ pub unsafe extern "C" fn nm_v2_batch_remove_draws(batch: *mut NmV2CommandBatch, 
             return NM_V2_ERR_INVALID_ARG;
         }
         let b = unsafe { &*batch };
+        let numbers = unsafe { core::slice::from_raw_parts(numbers, count as usize) };
+        let Ok(mut c) = b.cut.lock() else {
+            return NM_V2_ERR_FAULT;
+        };
         let Ok(mut p) = b.plan.lock() else {
             return NM_V2_ERR_FAULT;
         };
-        match p.remove_marked_draws(unsafe { core::slice::from_raw_parts(numbers, count as usize) }) {
-            Some(_) => NM_V2_OK,
-            None => NM_V2_ERR_PLAN,
+        if c.parts.is_empty() {
+            return if p.remove_marked_draws(numbers).is_some() { NM_V2_OK } else { NM_V2_ERR_PLAN };
         }
+        let last = c.parts.len() as u32;
+        if numbers.iter().any(|&n| n >> DRAW_PART_SHIFT > last) {
+            return NM_V2_ERR_PLAN;
+        }
+        for part in 0..=last {
+            let own: Vec<u32> = numbers.iter().filter(|&&n| n >> DRAW_PART_SHIFT == part).map(|&n| n & ((1 << DRAW_PART_SHIFT) - 1)).collect();
+            let plan = if part == last { &mut *p } else { &mut c.parts[part as usize] };
+            if plan.remove_marked_draws(&own).is_none() {
+                return NM_V2_ERR_PLAN;
+            }
+        }
+        NM_V2_OK
     })
 }
 
@@ -5326,6 +5544,88 @@ pub unsafe extern "C" fn nm_v2_batch_remove_draws(batch: *mut NmV2CommandBatch, 
 #[unsafe(no_mangle)]
 pub extern "C" fn nm_v2_take_removed_draw_flips() -> u64 {
     metal_plan::REMOVED_DRAW_FLIPS.swap(0, core::sync::atomic::Ordering::Relaxed)
+}
+
+/// What a draw is said to have taken, as the bits of an f32 in µs: the mock has no GPU to ask. 0: nothing is measured.
+#[cfg(any(test, feature = "host-mock"))]
+static TEST_US_PER_DRAW: AtomicU32 = AtomicU32::new(0);
+#[cfg(feature = "host-mock")]
+struct TestBatch {
+    bytes: Vec<u8>,
+    about: [u64; 2],
+    /// What was in the buffers it uses when it was committed, by their GPU address.
+    memory: Vec<(u64, Vec<u8>)>,
+}
+/// The batches since `nm_v2_test_forget_batches`, up to 64, as in `LAST_BATCH`.
+#[cfg(feature = "host-mock")]
+static ALL_BATCHES: Mutex<Vec<TestBatch>> = Mutex::new(Vec::new());
+
+#[cfg(feature = "host-mock")]
+fn test_memory_of(g: &DeviceInner, bytes: &[u8]) -> Vec<(u64, Vec<u8>)> {
+    let head = unsafe { core::ptr::read_unaligned(bytes.as_ptr().cast::<native_metal_schema::NmCommandBatchHeader>()) };
+    let one = core::mem::size_of::<native_metal_schema::NmResourceDescriptor>();
+    let mut out = Vec::new();
+    for i in 0..head.resource_count as usize {
+        let at = &bytes[head.resources_offset as usize + i * one..][..one];
+        let r = unsafe { core::ptr::read_unaligned(at.as_ptr().cast::<native_metal_schema::NmResourceDescriptor>()) };
+        if r.width > 0 && r.height > 1 {
+            continue; // a texture
+        }
+        if let Some((ptr, len)) = g.backend.bo_cpu_ptr(r.token).filter(|b| !b.0.is_null() && b.1 <= 1 << 22) {
+            out.push((r.gpu_addr.va, unsafe { core::slice::from_raw_parts(ptr, len) }.to_vec()));
+        }
+    }
+    out
+}
+
+/// What batch number `at` finds in memory at a GPU address: how many of `room` bytes there were.
+/// # Safety
+/// `to` has `room` bytes.
+#[cfg(feature = "host-mock")]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nm_v2_test_batch_memory(at: u32, va: u64, to: *mut u8, room: usize) -> usize {
+    let Ok(all) = ALL_BATCHES.lock() else { return 0 };
+    let Some(one) = all.get(at as usize) else { return 0 };
+    for (base, bytes) in &one.memory {
+        if va >= *base && va - base < bytes.len() as u64 {
+            let have = &bytes[(va - base) as usize..];
+            let n = have.len().min(room);
+            unsafe { core::ptr::copy_nonoverlapping(have.as_ptr(), to, n) };
+            return n;
+        }
+    }
+    0
+}
+
+#[cfg(feature = "host-mock")]
+#[unsafe(no_mangle)]
+pub extern "C" fn nm_v2_test_us_per_draw(us: f32) {
+    TEST_US_PER_DRAW.store(us.to_bits(), Ordering::Relaxed);
+}
+
+#[cfg(feature = "host-mock")]
+#[unsafe(no_mangle)]
+pub extern "C" fn nm_v2_test_forget_batches() {
+    if let Ok(mut all) = ALL_BATCHES.lock() {
+        all.clear();
+    }
+}
+
+/// As `nm_v2_test_last_batch`, for the batch number `at` since they were forgotten. 0: there is none.
+/// # Safety
+/// `to` has `room` bytes, `about` two entries.
+#[cfg(feature = "host-mock")]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nm_v2_test_batch(at: u32, to: *mut u8, room: usize, about: *mut u64) -> usize {
+    let Ok(all) = ALL_BATCHES.lock() else { return 0 };
+    let Some(one) = all.get(at as usize) else { return 0 };
+    unsafe {
+        core::ptr::copy_nonoverlapping(one.about.as_ptr(), about, 2);
+        if room > 0 {
+            core::ptr::copy_nonoverlapping(one.bytes.as_ptr(), to, one.bytes.len().min(room));
+        }
+    }
+    one.bytes.len()
 }
 
 /// The last commit as the PM4 emitter would get it (the mock emits nothing), its address space generation and the chip.
@@ -5375,6 +5675,13 @@ pub extern "C" fn nm_v2_batch_merge_from(
         let s_batch = unsafe { &*src };
         if d_batch.owner_device_id != s_batch.owner_device_id {
             return NM_V2_ERR_INVALID_ARG;
+        }
+        // What comes after a cut command buffer goes into its last part. One that is cut itself is not joined.
+        let Ok(s_cut) = s_batch.cut.lock() else {
+            return NM_V2_ERR_FAULT;
+        };
+        if !s_cut.parts.is_empty() {
+            return NM_V2_ERR_PLAN;
         }
         let Ok(mut dp) = d_batch.plan.lock() else {
             return NM_V2_ERR_FAULT;
@@ -7410,9 +7717,13 @@ pub extern "C" fn nm_v2_batch_prepend_copy_buffer(
             return NM_V2_ERR_INVALID_ARG;
         }
         let b = unsafe { &*batch };
-        let Ok(mut p) = b.plan.lock() else {
+        let Ok(mut c) = b.cut.lock() else {
             return NM_V2_ERR_FAULT;
         };
+        let Ok(mut last) = b.plan.lock() else {
+            return NM_V2_ERR_FAULT;
+        };
+        let p = c.parts.first_mut().unwrap_or(&mut last);
         p.prepend_blit_copy_buffer(
             token_from_raw(src_id, src_gen, src_kind, src_flags),
             src_offset,
@@ -7440,38 +7751,44 @@ pub extern "C" fn nm_v2_batch_has_write_to(
             return 0;
         }
         let b = unsafe { &*batch };
+        let writes = |p: &CommandPlan| -> i32 {
+            if !p.has_any_write() {
+                return 0;
+            }
+            if p.write_bloom_may_contain(token_id) && p.has_write_matching(|tok| tok.id == token_id) {
+                return 1;
+            }
+            if !is_maybe_alias {
+                return 0;
+            }
+            let Ok(m) = d.view_root_mirror.read() else {
+                return 1;
+            };
+            let target_root_id = m.get(&token_id).copied().unwrap_or(token_id);
+            if target_root_id != token_id
+                && p.write_bloom_may_contain(target_root_id)
+                && p.has_write_matching(|tok| tok.id == target_root_id)
+            {
+                return 1;
+            }
+            if p.has_write_matching(|tok| {
+                if !d.view_alias_filter.may_contain(tok.id) {
+                    return false;
+                }
+                m.get(&tok.id).copied().unwrap_or(tok.id) == target_root_id
+            }) {
+                1
+            } else {
+                0
+            }
+        };
+        let Ok(c) = b.cut.lock() else {
+            return 0;
+        };
         let Ok(p) = b.plan.lock() else {
             return 0;
         };
-        if !p.has_any_write() {
-            return 0;
-        }
-        if p.write_bloom_may_contain(token_id) && p.has_write_matching(|tok| tok.id == token_id) {
-            return 1;
-        }
-        if !is_maybe_alias {
-            return 0;
-        }
-        let Ok(m) = d.view_root_mirror.read() else {
-            return 1;
-        };
-        let target_root_id = m.get(&token_id).copied().unwrap_or(token_id);
-        if target_root_id != token_id
-            && p.write_bloom_may_contain(target_root_id)
-            && p.has_write_matching(|tok| tok.id == target_root_id)
-        {
-            return 1;
-        }
-        if p.has_write_matching(|tok| {
-            if !d.view_alias_filter.may_contain(tok.id) {
-                return false;
-            }
-            m.get(&tok.id).copied().unwrap_or(tok.id) == target_root_id
-        }) {
-            1
-        } else {
-            0
-        }
+        i32::from(writes(&p) != 0 || c.parts.iter().any(|p| writes(p) != 0))
     })
 }
 
@@ -7605,20 +7922,18 @@ pub extern "C" fn nm_v2_batch_has_write_to_any_exact(
             return 0;
         }
         let b = unsafe { &*batch };
+        let writes = |p: &CommandPlan| {
+            p.has_any_write()
+                && toks.iter().any(|&id| id != 0 && p.write_bloom_may_contain(id))
+                && p.has_write_matching(|tok| toks.contains(&tok.id))
+        };
+        let Ok(c) = b.cut.lock() else {
+            return 0;
+        };
         let Ok(p) = b.plan.lock() else {
             return 0;
         };
-        if !p.has_any_write() {
-            return 0;
-        }
-        if !toks.iter().any(|&id| id != 0 && p.write_bloom_may_contain(id)) {
-            return 0;
-        }
-        if p.has_write_matching(|tok| toks.contains(&tok.id)) {
-            1
-        } else {
-            0
-        }
+        i32::from(writes(&p) || c.parts.iter().any(writes))
     })
 }
 
@@ -7642,11 +7957,15 @@ pub extern "C" fn nm_v2_batch_snapshot_write_root_bloom(
     guard_ffi(|| {
         let d = unsafe { &*dev };
         let b = unsafe { &*batch };
+        let Ok(c) = b.cut.lock() else {
+            out.fill(u64::MAX);
+            return 1;
+        };
         let Ok(p) = b.plan.lock() else {
             out.fill(u64::MAX);
             return 1;
         };
-        if !p.has_any_write() {
+        if !p.has_any_write() && !c.parts.iter().any(CommandPlan::has_any_write) {
             out.fill(0);
             return 0;
         }
@@ -7656,18 +7975,20 @@ pub extern "C" fn nm_v2_batch_snapshot_write_root_bloom(
         };
         let mut bloom = [0u64; 8];
         let mut any = false;
-        let _ = p.has_write_matching(|tok| {
-            any = true;
-            metal_plan::bloom512_insert(&mut bloom, tok.id);
-            if d.view_alias_filter.may_contain(tok.id) {
-                if let Some(&root_id) = m.get(&tok.id) {
-                    if root_id != tok.id {
-                        metal_plan::bloom512_insert(&mut bloom, root_id);
+        for p in c.parts.iter().chain([&*p]) {
+            let _ = p.has_write_matching(|tok| {
+                any = true;
+                metal_plan::bloom512_insert(&mut bloom, tok.id);
+                if d.view_alias_filter.may_contain(tok.id) {
+                    if let Some(&root_id) = m.get(&tok.id) {
+                        if root_id != tok.id {
+                            metal_plan::bloom512_insert(&mut bloom, root_id);
+                        }
                     }
                 }
-            }
-            false
-        });
+                false
+            });
+        }
         out.copy_from_slice(&bloom);
         if any { 1 } else { 0 }
     })
@@ -7702,10 +8023,15 @@ pub extern "C" fn nm_v2_batch_patch_shader_ubos(
             parsed.push((p.patch_id, tok, p.offset, p.size_bytes));
         }
         let b = unsafe { &*batch };
+        let Ok(mut c) = b.cut.lock() else {
+            return NM_V2_ERR_FAULT;
+        };
         let Ok(mut plan) = b.plan.lock() else {
             return NM_V2_ERR_FAULT;
         };
-        let _ = plan.patch_shader_ubos(&parsed);
+        for p in c.parts.iter_mut().chain([&mut *plan]) {
+            let _ = p.patch_shader_ubos(&parsed);
+        }
         NM_V2_OK
     })
 }
@@ -10919,7 +11245,7 @@ pub extern "C" fn nm_v2_batch_commit(
     batch: *mut NmV2CommandBatch,
     out_fence_value: *mut u64,
 ) -> i32 {
-    batch_commit_impl(dev, batch, &[], out_fence_value)
+    batch_commit_parts(dev, batch, &[], out_fence_value)
 }
 
 /// Commit variant carrying commit-time `IOSurfaceGetSeed()` snapshots for `UniXNU/Adreno740`
@@ -10943,8 +11269,175 @@ pub extern "C" fn nm_v2_batch_commit_with_seeds(
         } else {
             unsafe { core::slice::from_raw_parts(import_seeds, import_seed_count as usize) }
         };
-        batch_commit_impl(dev, batch, seeds, out_fence_value)
+        batch_commit_parts(dev, batch, seeds, out_fence_value)
     })
+}
+
+/// Submits the parts of a cut command buffer one after the other, and the command buffer's fence is the last one's. The caller keeps
+/// other commits of this device out for the whole call, so nothing of this process gets between two parts on the same ring.
+fn batch_commit_parts(
+    dev: *mut NmV2Device,
+    batch: *mut NmV2CommandBatch,
+    import_seeds: &[NmV2ImportSeed],
+    out_fence_value: *mut u64,
+) -> i32 {
+    guard_ffi(|| {
+        if dev.is_null() || batch.is_null() || out_fence_value.is_null() {
+            return NM_V2_ERR_INVALID_ARG;
+        }
+        let (d, b) = unsafe { (&*dev, &*batch) };
+        let mut parts = {
+            let Ok(mut c) = b.cut.lock() else {
+                return NM_V2_ERR_FAULT;
+            };
+            if !b.plan.lock().is_ok_and(|p| p.active_pass_id() == 0) {
+                return NM_V2_ERR_PLAN;
+            }
+            core::mem::take(&mut *c).parts
+        };
+        if parts.is_empty() {
+            return batch_commit_impl(dev, batch, import_seeds, out_fence_value);
+        }
+        unsafe { *out_fence_value = 0 };
+        let began = std::time::Instant::now();
+        {
+            // `use_resource` and the pointers looked up at the commit count for the whole command buffer.
+            let Ok(mut last) = b.plan.lock() else {
+                return NM_V2_ERR_FAULT;
+            };
+            for p in &parts {
+                last.lease_like(p);
+            }
+            for p in &mut parts {
+                p.lease_like(&last);
+            }
+            let first = core::mem::replace(&mut *last, parts.remove(0));
+            parts.push(first);
+        }
+        let mut fence = 0u64;
+        let mut before = 0u64;
+        let mut next = parts.into_iter();
+        loop {
+            let rc = batch_commit_impl(dev, batch, import_seeds, &mut fence);
+            if rc != NM_V2_OK {
+                // The caller takes a command buffer that fails here for one the GPU never saw.
+                if before != 0 {
+                    let _ = nm_v2_wait_fence(dev, before, 2_000_000_000);
+                }
+                next.for_each(|p| d.checkin_plan(p));
+                return rc;
+            }
+            before = fence;
+            d.cut_stats.commits.fetch_add(1, Ordering::Relaxed);
+            let Some(plan) = next.next() else { break };
+            let Ok(mut now) = b.plan.lock() else {
+                return NM_V2_ERR_FAULT;
+            };
+            *now = plan;
+        }
+        d.cut_stats.commit_ns.fetch_add(began.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        unsafe { *out_fence_value = fence };
+        NM_V2_OK
+    })
+}
+
+/// Asked right after a pass was begun, by a process that is not the compositor: measure it, and where should it be cut? Writes up to
+/// `room` draw numbers to `at` and returns how many; `part_us` 0 only measures. The pass may have been moved into a new part already.
+/// `formats` tells passes apart that look the same here. Nothing is said about passes under one megapixel.
+/// # Safety
+/// `at` has `room` entries.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nm_v2_batch_plan_cuts(
+    dev: *mut NmV2Device, batch: *mut NmV2CommandBatch, formats: u64, part_us: u32, at: *mut u32, room: u32,
+) -> u32 {
+    catch_unwind(AssertUnwindSafe(|| {
+        if dev.is_null() || batch.is_null() || at.is_null() {
+            return 0;
+        }
+        let (d, b) = unsafe { (&*dev, &*batch) };
+        let Ok(mut c) = b.cut.lock() else { return 0 };
+        let Ok(mut p) = b.plan.lock() else { return 0 };
+        let Some(look) = p.look_at_active_pass().filter(|l| l.pixels >= 1_000_000) else { return 0 };
+        let same = look.kind ^ formats.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        let nth = match c.kinds.iter_mut().find(|k| k.0 == same) {
+            Some(k) => {
+                k.1 += 1;
+                k.1
+            }
+            None => {
+                c.kinds.push((same, 0));
+                0
+            }
+        };
+        let kind = same.rotate_left(7).wrapping_add(u64::from(nth));
+        p.watch_active_pass(kind);
+        let Some(cuts) = d.pass_costs.lock().ok().and_then(|costs| costs.cuts(kind, c.since, part_us as f32)) else { return 0 };
+        if part_us == 0 || !look.may_cut || c.parts.len() + 1 + cuts.draws.len() > 24 {
+            c.since = cuts.rest.max(c.since);
+            return 0;
+        }
+        if cuts.before {
+            let mut next = d.checkout_plan(d.next_batch_id.fetch_add(1, Ordering::Relaxed));
+            if p.move_fresh_pass(&mut next).is_ok() {
+                c.parts.push(core::mem::replace(&mut *p, next));
+                d.cut_stats.cuts.fetch_add(1, Ordering::Relaxed);
+            } else {
+                d.checkin_plan(next);
+                d.cut_stats.refused.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        c.since = cuts.rest;
+        let n = cuts.draws.len().min(room as usize);
+        unsafe { core::ptr::copy_nonoverlapping(cuts.draws.as_ptr(), at, n) };
+        if cuts.before || n > 0 {
+            d.cut_stats.long.fetch_add(1, Ordering::Relaxed);
+        }
+        n as u32
+    }))
+    .unwrap_or(0)
+}
+
+/// Cuts the open pass here. After that none of the state is set any more. On an error nothing has changed.
+#[unsafe(no_mangle)]
+pub extern "C" fn nm_v2_batch_cut_pass(dev: *mut NmV2Device, batch: *mut NmV2CommandBatch) -> i32 {
+    guard_ffi(|| {
+        if dev.is_null() || batch.is_null() {
+            return NM_V2_ERR_INVALID_ARG;
+        }
+        let began = std::time::Instant::now();
+        let (d, b) = unsafe { (&*dev, &*batch) };
+        if b.owner_device_id != d.device_id {
+            return NM_V2_ERR_INVALID_ARG;
+        }
+        let Ok(mut c) = b.cut.lock() else { return NM_V2_ERR_FAULT };
+        let Ok(mut p) = b.plan.lock() else { return NM_V2_ERR_FAULT };
+        let mut next = d.checkout_plan(d.next_batch_id.fetch_add(1, Ordering::Relaxed));
+        if p.cut_active_pass(&mut next).is_err() {
+            d.checkin_plan(next);
+            d.cut_stats.refused.fetch_add(1, Ordering::Relaxed);
+            return NM_V2_ERR_PLAN;
+        }
+        c.parts.push(core::mem::replace(&mut *p, next));
+        d.cut_stats.cuts.fetch_add(1, Ordering::Relaxed);
+        d.cut_stats.cut_ns.fetch_add(began.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        NM_V2_OK
+    })
+}
+
+/// Since the last call: passes measured, passes that were to be cut, passes that were, cuts, cuts that were refused, ns the cuts took,
+/// submissions of cut command buffers, ns these took, passes asked for that the GPU did not draw directly.
+/// # Safety
+/// `out` has 9 entries.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nm_v2_cut_stats(dev: *mut NmV2Device, out: *mut u64) {
+    if dev.is_null() || out.is_null() {
+        return;
+    }
+    let s = &unsafe { &*dev }.cut_stats;
+    let all = [&s.measured, &s.long, &s.cut, &s.cuts, &s.refused, &s.cut_ns, &s.commits, &s.commit_ns, &s.unsampled];
+    for (i, v) in all.into_iter().enumerate() {
+        unsafe { out.add(i).write(v.swap(0, Ordering::Relaxed)) };
+    }
 }
 
 fn batch_commit_impl(
@@ -10992,6 +11485,8 @@ fn batch_commit_impl(
             }
             core::mem::replace(&mut *p, replacement)
         };
+        let watches = taken_plan.take_watches();
+        d.cut_stats.cut.fetch_add(watches.iter().filter(|w| w.goes_on && w.first_draw == 0).count() as u64, Ordering::Relaxed);
 
         // Phase 1 (locked): drain queued CPU writes, resolve registry/hazards/cache ownership
         // (deferring wire `Vec<u8>` serialization copies to unlocked Phase 2!), return the warm
@@ -11107,6 +11602,8 @@ fn batch_commit_impl(
         } else {
             None
         };
+        #[cfg(all(any(target_os = "macos", target_os = "ios"), not(test), not(feature = "host-mock")))]
+        let mut samples_at: Option<(SampleBlock<'_>, u64)> = None;
         let (as_gen, mut opt_prepared, mut bl_cpu_ptrs, lrz_scratch_va, lrz_scratch_bytes, lrz_reset_tracker, lrz_invals, vsc_bo_va, vsc_bo_bytes, prof_ts_va, prof_ts_cpu, prof_ts_tok, prof_from_trigger, prof_want_ctrs, prof_trigger_path, fb_adapt_cfg) = {
             let Ok(mut g) = d.inner.lock() else {
                 if let Some(s) = opt_scratch.take() {
@@ -11742,6 +12239,10 @@ fn batch_commit_impl(
                     ([0u64; 16], 0u32, [0u64; 16], 0u32, 0u64)
                 }
             };
+            #[cfg(all(any(target_os = "macos", target_os = "ios"), not(test), not(feature = "host-mock")))]
+            if !watches.is_empty() {
+                samples_at = sampler_buffer(d, &mut g, as_gen).map(|va| (SampleBlock::reserve(&d.sample_blocks), va)).filter(|s| s.0.at.is_some());
+            }
             if lrz_va != 0 {
                 g.lrz_commit_pins = g.lrz_commit_pins.saturating_add(1);
             }
@@ -12113,6 +12614,10 @@ fn batch_commit_impl(
                     if fb_adapt_cfg.4 != 0 { 32 } else { 0 },
                 );
             }
+            if let Some((SampleBlock { at: Some(block), .. }, va)) = samples_at {
+                let ask = sample_requests(&watches, block);
+                unsafe { nm_pm4_a740_pass_samples_arm(ask.as_ptr(), ask.len() as u32, va) };
+            }
             let rc = unsafe {
                 if let Some(ref oq) = oq_cfg {
                     nm_pm4_a740_emit_batch_inprocess_borrowed_with_oq(
@@ -12136,6 +12641,7 @@ fn batch_commit_impl(
             if rc != 0 {
                 unsafe {
                     nm_pm4_a740_linear_fb_adapt_take(core::ptr::null_mut(), 0, core::ptr::null_mut());
+                    nm_pm4_a740_pass_samples_take(core::ptr::null_mut(), 0);
                 }
                 let pm4_detail = unsafe {
                     let p = nm_pm4_a740_last_error_detail();
@@ -12176,6 +12682,12 @@ fn batch_commit_impl(
             } as usize;
             (saw_cand != 0, probes[..n].to_vec())
         };
+        #[cfg(all(any(target_os = "macos", target_os = "ios"), not(test), not(feature = "host-mock")))]
+        let sampled = samples_at.map(|(block, _)| {
+            let mut got = [NmPm4PassSamples::default(); SAMPLE_PASSES as usize];
+            let n = unsafe { nm_pm4_a740_pass_samples_take(got.as_mut_ptr(), SAMPLE_PASSES) } as usize;
+            (block, watches.iter().copied().zip(got[..n].iter().copied()).collect::<Vec<_>>())
+        });
         #[cfg(all(any(target_os = "macos", target_os = "ios"), not(test), not(feature = "host-mock")))]
         let prof_captured = if prof_ts_va != 0 && frozen.command_count > 0 {
             let mut entries = vec![NmPm4PassProfileEntry::default(); 512];
@@ -13133,6 +13645,17 @@ fn batch_commit_impl(
             g.last_frozen_batch_bytes.clear();
             g.last_frozen_batch_bytes.extend_from_slice(&frozen.batch_bytes);
             g.last_frozen_as_gen = as_gen;
+            #[cfg(feature = "host-mock")]
+            if let Ok(mut all) = ALL_BATCHES.lock() {
+                if all.len() < 64 {
+                    let memory = test_memory_of(&g, &frozen.batch_bytes);
+                    all.push(TestBatch { bytes: frozen.batch_bytes.clone(), about: [frozen.address_space_generation, d.chip_id as u64], memory });
+                }
+            }
+            let us = f32::from_bits(TEST_US_PER_DRAW.load(Ordering::Relaxed));
+            for w in watches.iter().filter(|_| us > 0.0) {
+                learn_pass(d, w, Some((1..=w.draws).map(|n| (n, n as f32 * us)).collect()));
+            }
             d.checkin_wire_buf(core::mem::take(&mut frozen.batch_bytes));
         }
         g.telemetry.submit_count = g.telemetry.submit_count.saturating_add(1);
@@ -13146,6 +13669,11 @@ fn batch_commit_impl(
         let _ = (prof_ts_va, prof_ts_cpu, prof_ts_tok, prof_submit_id, prof_from_trigger, &prof_trigger_path, &fb_adapt_cfg);
         #[cfg(all(any(target_os = "macos", target_os = "ios"), not(test), not(feature = "host-mock")))]
         {
+            if let Some((mut block, passes)) = sampled {
+                if let Some(at) = block.at.take() {
+                    g.pass_sampler.pending.push_back((fence.value, at, passes));
+                }
+            }
             if fb_adapt_captured.0 {
                 g.linear_fb_adapt.seen_candidate = true;
             }
@@ -14234,6 +14762,114 @@ mod tests {
         );
 
         nm_v2_device_destroy(dev);
+    }
+
+    #[test]
+    fn a_long_pass_is_committed_in_parts_the_next_time() {
+        let mut dev: *mut NmV2Device = core::ptr::null_mut();
+        assert_eq!(nm_v2_device_create(0, &mut dev), NM_V2_OK);
+        let mut rt = NmV2ResourceInfo::default();
+        let mut buf = NmV2ResourceInfo::default();
+        let kind = ResourceKind::Texture2D as u16;
+        assert_eq!(nm_v2_resource_alloc(dev, kind, 1024 * 1024 * 4, 4096, PixelFormat::Bgra8Unorm as u16, 1024, 1024, 4096, 0, &mut rt), NM_V2_OK);
+        assert_eq!(nm_v2_resource_alloc(dev, ResourceKind::Buffer as u16, 4096, 4096, 0, 4096, 1, 4096, 0, &mut buf), NM_V2_OK);
+        let mut rp = NmV2RenderPassDesc::default();
+        (rp.color_count, rp.render_width, rp.render_height, rp.sample_count) = (1, 1024, 1024, 1);
+        rp.colors[0] = NmV2RenderAttachmentDesc {
+            token_id: rt.token_id,
+            token_generation: rt.token_generation,
+            token_kind: rt.token_kind,
+            token_flags: rt.token_flags,
+            load_action: LoadAction::Clear as u32,
+            store_action: StoreAction::Store as u32,
+            clear_value: [0; 4],
+        };
+        TEST_US_PER_DRAW.store(200f32.to_bits(), Ordering::Relaxed);
+        // 100 draws of 0.2 ms. `copy_at`: a copy after the pass, outside the buffer from 4096 on. Returns the result, the fence and the cuts.
+        let pass = |copy_at: u64| {
+            let mut batch: *mut NmV2CommandBatch = core::ptr::null_mut();
+            assert_eq!(nm_v2_batch_create(dev, &mut batch), NM_V2_OK);
+            assert_eq!(nm_v2_batch_begin_render_pass_mrt(batch, &rp, core::ptr::null(), 0), NM_V2_OK);
+            let mut at = [0u32; 8];
+            let n = unsafe { nm_v2_batch_plan_cuts(dev, batch, 1, 4500, at.as_mut_ptr(), 8) } as usize;
+            let (mut marks, mut passes) = (Vec::new(), Vec::new());
+            for draw in 0..100u32 {
+                if at[..n].contains(&draw) {
+                    assert_eq!(nm_v2_batch_cut_pass(dev, batch), NM_V2_OK);
+                }
+                assert_eq!(nm_v2_batch_draw_primitives(batch, PrimitiveType::TriangleList as u32, draw, 3, 1, 0), NM_V2_OK);
+                if draw % 10 == 0 {
+                    let mut of = 0;
+                    marks.push(unsafe { nm_v2_batch_mark_draw(batch, &mut of) } as u32);
+                    passes.push(of);
+                }
+            }
+            assert_eq!(nm_v2_batch_cut_pass(core::ptr::null_mut(), batch), NM_V2_ERR_INVALID_ARG);
+            assert_eq!(nm_v2_batch_end_render_pass(batch), NM_V2_OK);
+            assert_eq!(nm_v2_batch_cut_pass(dev, batch), NM_V2_ERR_PLAN); // no pass is open
+            assert_eq!(nm_v2_batch_op_count(batch) as usize, 102 + 2 * n);
+            assert_eq!(nm_v2_batch_has_write_to(dev, batch, rt.token_id), 1);
+            passes.dedup();
+            assert_eq!(passes.len(), n + 1);
+            assert_eq!(unsafe { nm_v2_batch_remove_draws(batch, marks.as_ptr(), marks.len() as u32) }, NM_V2_OK);
+            assert_eq!(unsafe { nm_v2_batch_remove_draws(batch, marks.as_ptr(), 1) }, NM_V2_ERR_PLAN); // known no more
+            if copy_at > 0 {
+                let (id, g, k, f) = (buf.token_id, buf.token_generation, buf.token_kind, buf.token_flags);
+                assert_eq!(nm_v2_batch_blit_copy_buffer(batch, id, g, k, f, 0, id, g, k, f, copy_at, 16), NM_V2_OK);
+            }
+            let mut fence = 77u64;
+            let rc = nm_v2_batch_commit(dev, batch, &mut fence);
+            nm_v2_batch_destroy(batch);
+            (rc, fence, n)
+        };
+        let stats = || {
+            let mut s = [0u64; 9];
+            unsafe { nm_v2_cut_stats(dev, s.as_mut_ptr()) };
+            s
+        };
+        let (rc, first, n) = pass(1024);
+        assert_eq!((rc, n), (NM_V2_OK, 0));
+        assert_eq!(stats()[0], 1);
+        let (rc, second, n) = pass(1024);
+        assert_eq!((rc, second, n), (NM_V2_OK, first + 5, 4));
+        let s = stats();
+        assert_eq!((s[0], s[1], s[2], s[3], s[4], s[6]), (5, 1, 1, 4, 1, 5)); // the one refused is the cut after the end
+        // What fails in the last part: the others were submitted and are waited for, and the caller hears of an error and no fence.
+        let (rc, none, n) = pass(4096);
+        assert!(rc != NM_V2_OK && none == 0 && n == 4, "{rc} {none} {n}");
+        assert_eq!(stats()[6], 4);
+        let (rc, third, _) = pass(1024);
+        assert_eq!((rc, third), (NM_V2_OK, second + 9));
+        assert_eq!(nm_v2_wait_fence(dev, third, 1_000_000_000), NM_V2_OK);
+        TEST_US_PER_DRAW.store(0, Ordering::Relaxed);
+        nm_v2_device_destroy(dev);
+    }
+
+    #[test]
+    fn times_the_gpu_wrote_become_a_curve() {
+        let watch = |draws| metal_plan::PassWatch { pass_id: 3, kind: 1, first_draw: 0, draws, goes_on: false };
+        let ask = sample_requests(&[watch(100), watch(1000)], 2);
+        assert_eq!((ask[0].first_slot, ask[0].stride, ask[1].first_slot, ask[1].stride), (1024, 8, 1088, 17));
+        let mut ticks = vec![0u64; 2048];
+        // Begun at 5000, a draw takes 192 ticks (10 µs).
+        for (i, draws) in (0..=100).step_by(8).chain([100]).enumerate() {
+            ticks[1024 + i] = 5000 + 192 * draws as u64;
+        }
+        let got = NmPm4PassSamples { drawn: 100, written: 14, ..ask[0] };
+        let curve = sample_curve(&watch(100), &got, &ticks).unwrap();
+        assert_eq!((curve.len(), curve[0], curve[12].0), (13, (8, 80.0), 100));
+        assert!((curve[12].1 - 1000.0).abs() < 0.01);
+        assert!(sample_curve(&watch(100), &NmPm4PassSamples { written: 0, ..got }, &ticks).is_none()); // in tiles
+        assert!(sample_curve(&watch(99), &got, &ticks).is_none()); // not that pass
+        assert!(sample_curve(&watch(100), &NmPm4PassSamples { first_slot: 2040, ..got }, &ticks).is_none());
+        ticks[1024 + 13] = 10; // nonsense
+        assert!(sample_curve(&watch(100), &got, &ticks).is_none());
+        // A pass whose last sample falls on its last draw.
+        let mut ticks = vec![0u64; 2048];
+        (ticks[1024], ticks[1025], ticks[1026], ticks[1027]) = (100, 292, 484, 676);
+        let got = NmPm4PassSamples { drawn: 16, written: 4, ..ask[0] };
+        let curve = sample_curve(&watch(16), &got, &ticks).unwrap();
+        assert!(curve.len() == 2 && curve[0].0 == 8 && curve[1].0 == 16 && (curve[1].1 - 30.0).abs() < 0.01, "{curve:?}");
     }
 
     #[test]

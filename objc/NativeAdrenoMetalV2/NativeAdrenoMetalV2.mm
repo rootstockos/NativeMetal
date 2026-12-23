@@ -4386,6 +4386,44 @@ static void nm_v2_repeat_note(const uint32_t *add) {
     for (uint32_t i = 0; i < kNMV2RepeatCounts && len < (int)sizeof row; ++i) len += snprintf(row + len, sizeof row - (size_t)len, " %s %llu", kNMV2RepeatNames[i], (unsigned long long)out[i]);
     os_log(OS_LOG_DEFAULT, "nmv2 %{public}s", row);
 }
+// NATIVE_METAL_CUT_PASSES=1, in every process but the compositor: a render pass that is drawn directly and was long the last time goes to the GPU
+// in several submissions of about 4.5 ms, so that the screen's work gets in between: the GPU changes rings only there. A number from 1000 on is the
+// wanted length in us. 2: the passes are only measured. 0: off. Without it NATIVE_METAL_CUT_PASSES_DEFAULT decides, and without both it is off.
+// How long a pass takes the GPU says itself (times after every few draws, nothing waits for them). A pass of a kind it has not seen stays whole.
+enum : uint32_t { kNMV2CutOff = ~0u, kNMV2CutMeasure = 0u };
+static constexpr uint32_t kNMV2MaxCuts = 8u;
+static uint32_t nm_v2_cut_part(void) {
+    static const uint32_t sPart = []() -> uint32_t {
+        const char *prog = getprogname();
+        if (prog && (!strcmp(prog, "WindowServer") || !strcmp(prog, "backboardd"))) return kNMV2CutOff;
+        if (nm_v2_base0_on()) return kNMV2CutOff;
+        for (const char *name : {"NATIVE_METAL_CUT_PASSES", "NATIVE_METAL_CUT_PASSES_DEFAULT"}) {
+            const char *e = getenv(name);
+            if (!e || e[0] < '0' || e[0] > '9') continue;
+            char *end = nullptr;
+            const unsigned long n = strtoul(e, &end, 10);
+            if (*end) continue;
+            return n == 1u ? 4500u : n == 2u ? kNMV2CutMeasure : n >= 1000u && n <= 100000u ? (uint32_t)n : kNMV2CutOff;
+        }
+        return kNMV2CutOff;
+    }();
+    return sPart;
+}
+static void nm_v2_cut_note(NmV2Device *dev) {
+#if !NM_V2_HOST_TEST  // the test reads them
+    static std::atomic<uint64_t> sSentAt{0ULL};
+    const uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    uint64_t sent = sSentAt.load(std::memory_order_relaxed);
+    if (now - sent < 1000000000ULL || !sSentAt.compare_exchange_strong(sent, now, std::memory_order_relaxed)) return;
+    uint64_t n[9] = {};
+    nm_v2_cut_stats(dev, n);
+    os_log(OS_LOG_DEFAULT, "nmv2 cuts %llu measured %llu long %llu cut %llu cuts %llu refused %llu cutus %llu parts %llu partus %llu unseen %llu",
+           (unsigned long long)(now / 1000000ULL), (unsigned long long)n[0], (unsigned long long)n[1], (unsigned long long)n[2], (unsigned long long)n[3],
+           (unsigned long long)n[4], (unsigned long long)(n[5] / 1000ULL), (unsigned long long)n[6], (unsigned long long)(n[7] / 1000ULL), (unsigned long long)n[8]);
+#else
+    (void)dev;
+#endif
+}
 // What the stencil test and its operation make of one value. `word` as from nm_v2_pack_stencil_word.
 struct NMV2StencilSide { uint32_t word; uint8_t read, write, ref; };
 static inline uint8_t nm_v2_stencil_after(const NMV2StencilSide &s, uint8_t old, bool deep) {
@@ -14110,11 +14148,14 @@ struct NMV2SingleSampleResolveCopy {
     BOOL _drop;             // NATIVE_METAL_DROP_HIDDEN and a pass it can follow
     uint32_t _dropPending;  // draws noted since the last draw that keeps them and that may be taken out
     uint32_t _base0Pass;    // its place in the batch, nm_v2_base0_on only
+    uint32_t _cutBase, _cutNext, _cuts;  // nm_v2_cut_part: the count of draws when the pass began, the next cut, and how many there are
+    uint32_t _cutAt[kNMV2MaxCuts];
 }
 @property(copy, nullable) NSString *label;
 - (BOOL)_flushPendingIndexedDraws;
 - (void)_flushViewportsAndScissors;
 - (void)_resetSubEncoderState;
+- (void)_cutPass;
 @end
 
 @interface NMV2DeferredRenderCommandEncoder : NMV2Object <MTLRenderCommandEncoder> {
@@ -32502,6 +32543,22 @@ static void nm_v2_copy_promoted_linear_to_ubwc(NMV2CommandBuffer *cb,
     enc->_fbDirtyFullRt = NO;
     enc->_fbDirtyMask = 0u;
     enc->_ended = NO;
+    enc->_cuts = enc->_cutNext = 0u;
+    if (nm_v2_cut_part() != kNMV2CutOff && !visBuf && !hasSepStencil && !resolveMask && !ssResolveCount && !enc->_twin && !enc->_ownsSlots &&
+        rp.sample_count <= 1u && renderArrayLen <= 1u) {
+        // A depth target in rows cannot be loaded again.
+        __unsafe_unretained NMV2Texture *dsTex = !rp.has_depth_stencil ? nil : depth0Tex ?: stencil0Tex;
+        const bool loads = !dsTex || dsTex->_layout == NM_LAYOUT_TILED_6_3 || dsTex->_layout == NM_LAYOUT_UBWC_4;
+        uint64_t formats = dsTex ? dsTex->_nmPixelFormat : 0u;
+        for (uint32_t ci = 0; ci < rp.color_count && ci < 8u; ++ci)
+            if (colorTextures[ci]) formats = formats * 1031u + colorTextures[ci]->_nmPixelFormat * 8u + colorTextures[ci]->_layout;
+        NMV2DeviceState *cutSt = nm_v2_cb_device_state(self);
+        if (cutSt && cutSt->_dev) {
+            enc->_cutBase = _diagDrawCount;
+            enc->_cuts = nm_v2_batch_plan_cuts(cutSt->_dev, _batch, formats, loads ? nm_v2_cut_part() : kNMV2CutMeasure, enc->_cutAt, kNMV2MaxCuts);
+            nm_v2_cut_note(cutSt->_dev);
+        }
+    }
     _diagLastRpW = rp.render_width;
     _diagLastRpH = rp.render_height;
     _diagLastRpMrt = rp.color_count;
@@ -40131,6 +40188,38 @@ extern "C" void nm_v2_host_test_refuse_draws(int count) { gNMV2TestRefuse = coun
     return YES;
 }
 
+// Before a draw: goes on with the pass in the next submission, see nm_v2_cut_part. There everything is set again, by the draws' own way. The new
+// submission finds what was drawn in memory, so nothing is left to wait for.
+- (void)_cutPass {
+    if (_cutNext >= _cuts) return;
+    // From the first draw on that reads the target, or counts pixels, the rest stays together.
+    if (_ended || !_pipeline || _pipeline->_fsFbFetchMask || _visibilityMode != MTLVisibilityResultModeDisabled) {
+        _cuts = 0u;
+        return;
+    }
+    if (_cmdBuf->_diagDrawCount - _cutBase < _cutAt[_cutNext]) return;
+    ++_cutNext;
+    NMV2DeviceState *st = nm_v2_cb_device_state(_cmdBuf);
+    if (!st || !st->_dev || (_pendingIndexedDrawCount > 0u && ![self _flushPendingIndexedDraws])) return;
+    if (_drop) [self _dropKeep];
+    if (nm_v2_batch_cut_pass(st->_dev, _cmdBuf->_batch) != NM_V2_OK) {
+        _cuts = 0u;
+        return;
+    }
+    _pipelineStateDirty = _viewportScissorDirty = _blendColorDirty = _depthBiasDirty = _depthStencilDirty = _vertexBuffersDirty = YES;
+    _vsBindlessDirty = _fsBindlessDirty = YES;
+    _hasEmittedVsBindless = _hasEmittedFsBindless = _tier2HeapsBound = NO;
+    _lastVsBindlessPso = _lastFsBindlessPso = nil;
+    _fbDirtyRectCount = 0u;
+    _fbDirtyFullRt = NO;
+    _fbDirtyMask = 0u;
+    if (_repeatLast) _repeatLast->valid = false;
+    if (++_slots->useMemoEpoch == 0u) {
+        memset(_slots->useMemo, 0, sizeof(_slots->useMemo));
+        _slots->useMemoEpoch = 1u;
+    }
+}
+
 - (BOOL)_flushDrawState {
     if (_drop) [self _dropKeep];  // an indirect draw
     return [self _flushDrawStateAndCommitDraw:nullptr];
@@ -40383,6 +40472,7 @@ enum NMV2DrawAgain : uint32_t { kNMV2DrawAlways, kNMV2DrawSkip, kNMV2DrawStencil
          instanceCount:(NSUInteger)instanceCount
           baseInstance:(NSUInteger)baseInstance {
     if (vertexCount == 0 || instanceCount == 0) return;
+    if (__builtin_expect(_cuts != 0u, 0)) [self _cutPass];
     uint32_t pt = NM_PRIM_TRIANGLE_LIST;
     if (!nm_v2_map_prim_type(primitiveType, &pt)) {
         [self _recordError:NM_V2_ERR_UNSUPPORTED message:@"unsupported MTLPrimitiveType"];
@@ -40436,6 +40526,7 @@ enum NMV2DrawAgain : uint32_t { kNMV2DrawAlways, kNMV2DrawSkip, kNMV2DrawStencil
                    baseVertex:(NSInteger)baseVertex
                  baseInstance:(NSUInteger)baseInstance {
     if (indexCount == 0 || instanceCount == 0 || _ended || !_slots) return;
+    if (__builtin_expect(_cuts != 0u, 0)) [self _cutPass];
     __unsafe_unretained NMV2Buffer *ib = nm_v2_as_buffer(indexBuffer);
     if (!ib) {
         [self _recordError:NM_V2_ERR_INVALID_ARG message:@"indexBuffer is not a NativeAdrenoMetalV2 buffer"];
@@ -40663,6 +40754,7 @@ regularIndexed:
 - (void)drawPrimitives:(MTLPrimitiveType)primitiveType
         indirectBuffer:(id<MTLBuffer>)indirectBuffer
   indirectBufferOffset:(NSUInteger)indirectBufferOffset {
+    if (__builtin_expect(_cuts != 0u, 0)) [self _cutPass];
     if (![self _flushDrawState]) return;
     __unsafe_unretained NMV2Buffer *ind = nm_v2_as_buffer(indirectBuffer);
     if (!ind) {
@@ -40705,6 +40797,7 @@ regularIndexed:
             indexBufferOffset:(NSUInteger)indexBufferOffset
                indirectBuffer:(id<MTLBuffer>)indirectBuffer
          indirectBufferOffset:(NSUInteger)indirectBufferOffset {
+    if (__builtin_expect(_cuts != 0u, 0)) [self _cutPass];
     if (![self _flushDrawState]) return;
     __unsafe_unretained NMV2Buffer *ib = nm_v2_as_buffer(indexBuffer);
     __unsafe_unretained NMV2Buffer *ind = nm_v2_as_buffer(indirectBuffer);
@@ -41975,6 +42068,7 @@ controlPointIndexBufferOffset:(NSUInteger)controlPointIndexBufferOffset
     } guard{cb};
     NMV2RenderCommandEncoder *realEnc = (NMV2RenderCommandEncoder *)[cb renderCommandEncoderWithDescriptor:desc];
     if (!realEnc) return;
+    realEnc->_cuts = 0u;
     NSUInteger idx = 0;
     for (NMV2DeferredRenderCommandEncoder *sub in subs) {
         if (idx > 0) {
@@ -51315,6 +51409,7 @@ extern "C" BOOL nm_v2_host_test_split_pass(id<MTLRenderCommandEncoder> enc) {
     return nm_v2_batch_test_split_pass(e->_cmdBuf->_batch) == NM_V2_OK;
 }
 #endif
+extern "C" void nm_v2_host_test_cut_stats(id<MTLDevice> device, uint64_t out[9]) { nm_v2_cut_stats(nm_v2_state(device)->_dev, out); }
 extern "C" uint32_t nm_v2_host_test_drop_mode(void) { return nm_v2_drop_mode(); }
 extern "C" uint64_t nm_v2_host_test_watched(id<MTLDevice> device) { return nm_v2_watch_count(nm_v2_state(device)->_dev); }
 extern "C" BOOL nm_v2_host_test_has_twin(id<MTLTexture> tex) { return nm_v2_twin_of(nm_v2_as_texture(tex)) != nil; }

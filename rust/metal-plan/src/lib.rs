@@ -17,12 +17,14 @@
 
 pub mod batch_builder;
 pub mod layout;
+pub mod pass_cost;
 pub mod render_pass;
 pub mod resource;
 pub mod sync;
 
 pub use batch_builder::*;
 pub use layout::*;
+pub use pass_cost::*;
 pub use render_pass::*;
 pub use resource::*;
 pub use sync::*;

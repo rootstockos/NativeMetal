@@ -323,6 +323,19 @@ void nm_pm4_a740_linear_fb_adapt_arm(const uint64_t *promote_sigs, uint32_t prom
 uint32_t nm_pm4_a740_linear_fb_adapt_take(NmPm4LinearFbProbeEntry *out_probes, uint32_t max_probes,
                                           uint32_t *out_saw_candidate);
 
+/* The next batch this thread emits writes the GPU's time (19.2 MHz) around these passes and after every `stride` draws in them, at the
+ * end of the pipe: nothing waits for it. Only in passes that are drawn directly; `written` stays 0 for the others. */
+typedef struct NmPm4PassSamples {
+    uint32_t pass_id;
+    uint32_t stride;
+    uint32_t first_slot; /* 8 bytes each: when the pass began, after `stride` draws, after twice as many ..., when it ended */
+    uint32_t max_slots;  /* at least 2 */
+    uint32_t drawn;      /* out: draws in it, with those that were taken out */
+    uint32_t written;    /* out: slots */
+} NmPm4PassSamples;
+void nm_pm4_a740_pass_samples_arm(const NmPm4PassSamples *passes, uint32_t count, uint64_t ts_va);
+uint32_t nm_pm4_a740_pass_samples_take(NmPm4PassSamples *out, uint32_t max_passes);
+
 #ifdef __cplusplus
 }
 #endif

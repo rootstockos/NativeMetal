@@ -1,0 +1,450 @@
+// SPDX-License-Identifier: BSD-2-Clause-Patent
+// NATIVE_METAL_CUT_PASSES: a long render pass goes to the GPU in several submissions. The same pass is encoded whole and cut; the driver's command
+// streams of both are read as the GPU reads them, and at every draw all registers, constants, descriptors and draw states must be the same. Where two
+// addresses differ, what lies there counts. The mock GPU says that every draw took as long as the test wants.
+// Arguments: ROUNDS SEED for the random passes.
+#import <Foundation/Foundation.h>
+#import <Metal/Metal.h>
+#include <algorithm>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <functional>
+#include <map>
+#include <random>
+#include <string>
+#include <vector>
+#include "pm4_a740/pm4_a740_cabi.h"
+
+extern "C" id<MTLDevice> nm_v2_create_host_test_device(void);
+extern "C" id<MTLFunction> nm_v2_host_test_make_reflected_fn(id<MTLDevice> device, const char *name, NSUInteger fnType, const uint64_t slotMask[4], uint32_t maxSlot, BOOL fsUsesDescSet1);
+extern "C" void nm_v2_host_test_set_shader(id<MTLFunction> fn, const uint8_t sourceHash[32], uint32_t reflFlags, uint32_t fetches, uint64_t textures);
+extern "C" void nm_v2_host_test_set_vertex_reads(id<MTLFunction> fn, uint32_t slots, uint32_t uboSlot, uint32_t uboBytes, uint32_t writes);
+extern "C" void nm_v2_host_test_cut_stats(id<MTLDevice> device, uint64_t out[9]);
+extern "C" uint32_t nm_v2_host_test_texture_hw_sample_count(id<MTLTexture> tex);
+extern "C" void nm_v2_test_us_per_draw(float us);
+extern "C" void nm_v2_test_forget_batches(void);
+extern "C" size_t nm_v2_test_batch(uint32_t at, uint8_t *to, size_t room, uint64_t about[2]);
+extern "C" size_t nm_v2_test_batch_memory(uint32_t at, uint64_t va, uint8_t *to, size_t room);
+extern "C" const char *nm_pm4_a740_last_error_detail(void);
+
+enum Stat { kMeasured, kLong, kCut, kCuts, kRefused, kCutNs, kCommits, kCommitNs, kUnseen };
+static const NSUInteger N = 1024;
+static int sFailed, sMode;  // 0 off, 1 cut, 2 measured only
+static void check(const std::string &what, bool ok) { printf("%s: %s\n", ok ? "PASS" : "FAIL", what.c_str()); sFailed += !ok; }
+
+static id<MTLDevice> dev;
+static id<MTLCommandQueue> queue;
+static id<MTLTexture> color, deep, small, smallDeep, many, manyDeep, pictures[4];
+static id<MTLSamplerState> samplers[2];
+static std::vector<id<MTLRenderPipelineState>> pipes;
+static id<MTLRenderPipelineState> fetching, samplePipe;
+static std::vector<id<MTLDepthStencilState>> tests;
+static id<MTLBuffer> vertices, indices, arguments;
+
+// ---- What the GPU reads
+struct Words { uint64_t va = 0; std::vector<uint32_t> now; };  // at an address, or in the command itself
+struct Shot {
+    std::vector<uint32_t> draw;
+    std::map<uint32_t, uint32_t> regs;
+    std::map<uint64_t, Words> loads;
+    uint32_t batch;
+};
+static void run(uint32_t batch, const uint32_t *w, size_t count, Shot &now, std::vector<Shot> &out, int depth = 0) {
+    for (size_t i = 0; i < count;) {
+        const uint32_t type = w[i] >> 28;
+        const size_t n = type == 7 ? w[i] & 0x3fff : w[i] & 0x7f;
+        if ((type != 7 && type != 4) || i + n >= count + (n == 0)) { printf("FAIL: word %08x at %zu of %zu, depth %d, first %08x %08x\n", w[i], i, count, depth, w[0], w[1]); exit(1); }
+        const uint32_t *p = w + i + 1;
+        if (type == 4) {
+            for (size_t k = 0; k < n; ++k) now.regs[(w[i] >> 8 & 0x3ffff) + (uint32_t)k] = p[k];
+        } else {
+            const uint32_t op = w[i] >> 16 & 0x7f;
+            const auto follow = [&](uint64_t va, size_t words) {
+                std::vector<uint32_t> in(words);
+                if (depth < 3 && nm_v2_test_batch_memory(batch, va, (uint8_t *)in.data(), words * 4) == words * 4) run(batch, in.data(), words, now, out, depth + 1);
+                else now.loads[1ull << 60 | va] = {va, {(uint32_t)words}};
+            };
+            if (op == 0x5c || op == 0x5d) for (size_t k = 0; k + 1 < n; k += 2) now.regs[p[k] & 0x3ffff] = p[k + 1];  // CP_CONTEXT_REG_BUNCH
+            else if (op == 0x43) for (size_t k = 0; k + 2 < n; k += 3) {  // CP_SET_DRAW_STATE; the host build has no real pipeline state, what lies there only names the shaders
+                if (p[k] & 1u << 18) { for (uint64_t g = 0; g < 32; ++g) now.loads.erase(1ull << 60 | g); continue; }
+                now.loads[1ull << 60 | p[k] >> 24] = {p[k + 1] | (uint64_t)p[k + 2] << 32, {p[k] & 0xffff}};
+            }
+            else if (op == 0x3f) follow(p[0] | (uint64_t)p[1] << 32, p[2] & 0xfffff);
+            else if (op == 0x32 || op == 0x34 || op == 0x36) {  // CP_LOAD_STATE6_*
+                const uint32_t to = p[0] & 0x3fff, kind = p[0] >> 14 & 3, from = p[0] >> 16 & 3, block = p[0] >> 18 & 0xf, units = p[0] >> 22;
+                const uint64_t key = (uint64_t)block << 32 | (uint64_t)kind << 28 | to;
+                Words x;
+                if (from == 0) x.now.assign(p + 3, p + n);
+                else { x.va = p[1] | (uint64_t)p[2] << 32; x.now = {units, from}; }
+                now.loads[key] = x;
+            } else if (op == 0x38 || op == 0x2a || op == 0x22 || op == 0x28 || op == 0x29 || op == 0x3b) {  // the draws
+                Shot s = now;
+                s.batch = batch;
+                s.draw.assign(p, p + n);
+                s.draw.push_back(op);
+                out.push_back(s);
+            }
+        }
+        i += n + 1;
+    }
+}
+static uint32_t batches(void) { uint32_t n = 0; uint64_t about[2]; while (nm_v2_test_batch(n, nullptr, 0, about)) ++n; return n; }
+static std::vector<Shot> shots(uint32_t at) {
+    uint64_t about[2];
+    std::vector<uint8_t> bytes(nm_v2_test_batch(at, nullptr, 0, about));
+    nm_v2_test_batch(at, bytes.data(), bytes.size(), about);
+    NmPm4EmitConfig config = {};
+    config.max_dwords_per_ib = 1000000; config.max_bo_refs_per_ib = 65536; config.max_relocs_per_ib = 1048576; config.max_segments = 128;
+    config.chip_id = (uint32_t)about[1];
+    NmPm4SegmentedResult pm4 = {};
+    const int status = (int)nm_pm4_a740_emit_batch_inprocess(bytes.data(), bytes.size(), about[0], &config, &pm4);
+    if (status) { printf("FAIL: the command stream: %d %s\n", status, nm_pm4_a740_last_error_detail()); exit(1); }
+    std::vector<Shot> out;
+    Shot now;
+    run(at, pm4.words, pm4.word_count, now, out);
+    nm_pm4_a740_result_free(&pm4);
+    return out;
+}
+struct Seen { std::vector<Shot> shots; std::vector<size_t> parts; uint32_t first = 0; };
+static Seen seen(uint32_t from) {
+    Seen s;
+    s.first = from;
+    for (uint32_t i = from; i < batches(); ++i) {
+        std::vector<Shot> one = shots(i);
+        s.parts.push_back(one.size());
+        for (Shot &x : one) s.shots.push_back(std::move(x));
+    }
+    return s;
+}
+struct Pair { uint32_t i, j; };  // the two batches
+static bool alike(const Pair &p, uint64_t x, uint64_t y, int depth);
+static bool words(const Pair &p, const uint32_t *x, const uint32_t *y, size_t n, int depth) {
+    for (size_t k = 0; k < n; ++k) {
+        if (x[k] == y[k]) continue;
+        if (k + 1 < n && alike(p, x[k] | (uint64_t)x[k + 1] << 32, y[k] | (uint64_t)y[k + 1] << 32, depth)) { ++k; continue; }
+        return false;
+    }
+    return true;
+}
+// Two addresses are alike if 64 bytes there are; the lowest bits may be flags, the highest a size.
+static bool alike(const Pair &p, uint64_t x, uint64_t y, int depth) {
+    if (x == y) return true;
+    if (x >> 48 != y >> 48 || depth < 0 || (x & 63) != (y & 63)) return false;
+    uint32_t a[16], b[16];
+    for (uint64_t low : {0x3full, 0ull}) {
+        const uint64_t mask = 0xffffffffffffull & ~low;
+        if (low && !(x & 3)) continue;
+        if (nm_v2_test_batch_memory(p.i, x & mask, (uint8_t *)a, 64) == 64 && nm_v2_test_batch_memory(p.j, y & mask, (uint8_t *)b, 64) == 64) return words(p, a, b, 16, depth - 1);
+    }
+    return false;
+}
+// Registers that a draw does not read: those of the 2D engine, which clears the targets, the one that only says what to load again (SP_UPDATE_CNTL),
+// the restart index without indices, with an indirect draw the two offsets that the command itself writes, and vertex buffers and formats if the pipeline has no
+// vertex attributes.
+static bool ignored(uint32_t reg, const Shot &s, bool attributes) {
+    if (reg >= 0xa010 && reg < 0xa0f0) return !attributes;
+    const uint32_t op = s.draw.back(), source = s.draw[0] >> 6 & 3;
+    if (reg >> 4 == 0x850 || (reg >= 0x8c00 && reg < 0x8c30) || reg == 0xa9bf || reg == 0xb2d2 || reg == 0xab1f) return true;
+    if (reg == 0x9b15) return source == 2;  // DI_SRC_SEL_AUTO_INDEX
+    return (reg == 0xa00e || reg == 0xa00f) && op == 0x2a;
+}
+static std::string differ(const Shot &x, const Shot &y, bool attributes) {
+    const Pair p{x.batch, y.batch};
+    char row[200];
+    if (x.draw.size() != y.draw.size() || !words(p, x.draw.data(), y.draw.data(), x.draw.size(), 1)) return "the draw";
+    for (auto r = x.regs.begin(); r != x.regs.end(); ++r) {
+        if (ignored(r->first, x, attributes)) continue;
+        const auto o = y.regs.find(r->first);
+        if (o == y.regs.end()) { snprintf(row, sizeof row, "register %04x is not set (%08x)", r->first, r->second); return row; }
+        if (o->second == r->second) continue;
+        const auto h = x.regs.find(r->first + 1), k = y.regs.find(r->first + 1);
+        if (h != x.regs.end() && k != y.regs.end() && alike(p, r->second | (uint64_t)h->second << 32, o->second | (uint64_t)k->second << 32, 2)) continue;
+        snprintf(row, sizeof row, "register %04x: %08x %08x", r->first, r->second, o->second);
+        return row;
+    }
+    for (const auto &r : y.regs) if (!ignored(r.first, x, attributes) && !x.regs.count(r.first)) { snprintf(row, sizeof row, "register %04x is only set in the part (%08x)", r.first, r.second); return row; }
+    for (const auto &l : x.loads) {
+        const auto o = y.loads.find(l.first);
+        if (o == y.loads.end()) { snprintf(row, sizeof row, "load %010llx is not there", l.first); return row; }
+        const Words &u = l.second, &v = o->second;
+        if (u.now.size() != v.now.size() || !words(p, u.now.data(), v.now.data(), u.now.size(), 1) || !alike(p, u.va, v.va, 2)) { snprintf(row, sizeof row, "load %010llx: %llx %llx", l.first, u.va, v.va); return row; }
+    }
+    return "";
+}
+
+// ---- Passes
+typedef id<MTLRenderCommandEncoder> Enc;
+static MTLRenderPassDescriptor *targets(id<MTLTexture> c, id<MTLTexture> d) {
+    MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
+    rp.colorAttachments[0].texture = c;
+    rp.colorAttachments[0].loadAction = MTLLoadActionClear;
+    rp.colorAttachments[0].storeAction = MTLStoreActionStore;
+    rp.depthAttachment.texture = rp.stencilAttachment.texture = d;
+    rp.depthAttachment.loadAction = rp.stencilAttachment.loadAction = MTLLoadActionClear;
+    rp.depthAttachment.storeAction = rp.stencilAttachment.storeAction = MTLStoreActionDontCare;
+    return rp;
+}
+static void plainDraws(Enc e, int n) {
+    [e setRenderPipelineState:pipes[0]];
+    [e setVertexBuffer:vertices offset:0 atIndex:1];
+    float m[16] = {1};
+    for (int i = 0; i < n; ++i) {
+        m[3] = i;
+        [e setVertexBytes:m length:sizeof m atIndex:0];
+        [e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+    }
+}
+static id<MTLCommandBuffer> pass(const std::function<void(Enc)> &body, MTLRenderPassDescriptor *rp = nil, int times = 1) {
+    id<MTLCommandBuffer> cb = [queue commandBuffer];
+    for (int i = 0; i < times; ++i) {
+        Enc e = [cb renderCommandEncoderWithDescriptor:rp ?: targets(color, deep)];
+        body(e);
+        [e endEncoding];
+    }
+    [cb commit];
+    [cb waitUntilCompleted];
+    return cb;
+}
+static std::vector<uint64_t> stats(void) { std::vector<uint64_t> s(9); nm_v2_host_test_cut_stats(dev, s.data()); return s; }
+// The driver goes by the longer one of the last two passes of a kind: this makes it take the next one for a short one.
+static void calm(MTLRenderPassDescriptor *(^rp)(void) = nil) {
+    nm_v2_test_us_per_draw(0.01f);
+    for (int i = 0; i < 2; ++i) pass([](Enc e) { plainDraws(e, 2); }, rp ? rp() : nil, 2);
+}
+// The same twice: whole, because nothing long was seen yet, and after that as the driver likes. `us` for a draw.
+static void twice(float us, const std::function<void(void)> &body, Seen &whole, Seen &after, MTLRenderPassDescriptor *(^rp)(void) = nil) {
+    calm(rp);
+    nm_v2_test_us_per_draw(us);
+    nm_v2_test_forget_batches();
+    body();
+    whole = seen(0);
+    nm_v2_test_us_per_draw(0.01f);
+    (void)stats();
+    const uint32_t from = batches();
+    body();
+    after = seen(from);
+}
+static std::vector<bool> sAttributes;  // of the draws of the last random pass
+static std::string compare(const Seen &a, const Seen &b) {
+    if (a.shots.size() != b.shots.size()) return std::to_string(a.shots.size()) + " and " + std::to_string(b.shots.size()) + " draws";
+    for (size_t i = 0; i < a.shots.size(); ++i) {
+        const std::string d = differ(a.shots[i], b.shots[i], i < sAttributes.size() && sAttributes[i]);
+        if (!d.empty()) return "draw " + std::to_string(i) + " (part " + std::to_string(b.shots[i].batch - b.first) + "): " + d;
+    }
+    return "";
+}
+static std::string sizes(const Seen &s) { std::string t; for (size_t n : s.parts) t += (t.empty() ? "" : " ") + std::to_string(n); return t; }
+
+static void randomDraws(Enc e, int n, std::minstd_rand r, bool fetch = false) {
+    std::vector<uint8_t> bytes(64);
+    const auto put = [&](int stage) { for (auto &b : bytes) b = (uint8_t)r(); stage ? [e setFragmentBytes:bytes.data() length:64 atIndex:0] : [e setVertexBytes:bytes.data() length:64 atIndex:0]; };
+    [e setRenderPipelineState:pipes[0]];
+    [e setVertexBuffer:vertices offset:0 atIndex:1];
+    [e setVertexBuffer:vertices offset:256 atIndex:2];
+    put(0); put(1);
+    for (int i = 0; i < 4; ++i) [e setFragmentTexture:pictures[i] atIndex:i];
+    [e setFragmentSamplerState:samplers[0] atIndex:0];
+    sAttributes.clear();
+    size_t pipe = 0;
+    for (int i = 0; i < n; ++i) {
+        const int run = r() % 6 == 0 ? 1 + (int)(r() % 9) : 1;  // draws with nothing between them are put together
+        for (int k = (int)(r() % 4); k > 0; --k) switch (r() % 17) {
+            case 0: pipe = r() % pipes.size(); [e setRenderPipelineState:pipes[pipe]]; break;
+            case 1: [e setDepthStencilState:tests[r() % tests.size()]]; break;
+            case 2: [e setStencilFrontReferenceValue:r() % 256 backReferenceValue:r() % 256]; break;
+            case 3: [e setViewport:(MTLViewport){(double)(r() % 100), (double)(r() % 100), 100.0 + r() % 800, 100.0 + r() % 800, 0, r() % 2 ? 1.0 : 0.5}]; break;
+            case 4: [e setScissorRect:(MTLScissorRect){r() % 100, r() % 100, 100 + r() % 800, 100 + r() % 800}]; break;
+            case 5: [e setCullMode:(MTLCullMode)(r() % 3)]; break;
+            case 6: [e setFrontFacingWinding:(MTLWinding)(r() % 2)]; break;
+            case 7: [e setDepthBias:r() % 5 slopeScale:r() % 3 clamp:0]; break;
+            case 8: [e setBlendColorRed:(r() % 9) / 8.f green:0.5f blue:0 alpha:1]; break;
+            case 9: [e setDepthClipMode:(MTLDepthClipMode)(r() % 2)]; break;
+            case 10: [e setVertexBuffer:vertices offset:16 * (r() % 64) atIndex:1]; break;
+            case 11: put(0); break;
+            case 12: put(1); break;
+            case 13: [e setFragmentTexture:pictures[r() % 4] atIndex:r() % 4]; break;
+            case 14: [e setFragmentSamplerState:samplers[r() % 2] atIndex:0]; break;
+            case 16: [e setVertexBufferOffset:16 * (r() % 64) atIndex:2]; break;
+            case 15: [e setTriangleFillMode:(MTLTriangleFillMode)(r() % 2)]; break;
+        }
+        if (fetch && r() % 40 == 0) { pipe = 0; [e setRenderPipelineState:fetching]; }
+        const uint32_t way = r() % 8;
+        for (int k = 0; k < run; ++k) {
+            sAttributes.push_back(pipe >= 4);
+            if (way < 4) [e drawIndexedPrimitives:MTLPrimitiveTypeTriangle indexCount:3 + 3 * (r() % 3) indexType:MTLIndexTypeUInt16 indexBuffer:indices indexBufferOffset:12 * (r() % 50) instanceCount:1 + r() % 2 baseVertex:r() % 3 baseInstance:0];
+            else if (way < 6) [e drawPrimitives:r() % 2 ? MTLPrimitiveTypeTriangle : MTLPrimitiveTypeTriangleStrip vertexStart:r() % 9 vertexCount:3 + r() % 6 instanceCount:1 baseInstance:r() % 2];
+            else if (way == 6) [e drawIndexedPrimitives:MTLPrimitiveTypeTriangle indexType:MTLIndexTypeUInt16 indexBuffer:indices indexBufferOffset:0 indirectBuffer:arguments indirectBufferOffset:0];
+            else [e drawPrimitives:MTLPrimitiveTypeTriangle indirectBuffer:arguments indirectBufferOffset:32];
+        }
+    }
+}
+static void randomPasses(int rounds, unsigned seed) {
+    printf("== random passes\n");
+    std::minstd_rand r(seed);
+    size_t drawn = 0, parts = 0, bad = 0, uneven = 0;
+    for (int round = 0; round < rounds; ++round) @autoreleasepool {
+        const std::minstd_rand own(1 + r() % 1000000);
+        const int n = 30 + (int)(r() % 120);
+        const float us = 50.f + r() % 200;
+        const bool fetch = r() % 5 == 0;
+        Seen whole, after;
+        twice(us, [&] { pass([&](Enc e) { randomDraws(e, n, own, fetch); }); }, whole, after);
+        const std::string d = compare(whole, after);
+        drawn += whole.shots.size(); parts += after.parts.size();
+        if (whole.parts.size() != 1 || !d.empty()) { if (++bad <= 3) printf("  round %d: %s; %s\n", round, d.c_str(), sizes(after).c_str()); }
+        const float all = whole.shots.size() * us;
+        const size_t want = sMode != 1 || all <= 6000 ? 1 : std::min<size_t>(8, std::max<size_t>(2, (size_t)ceilf(all / 4950)));
+        if (!fetch && after.parts.size() != want) { if (++uneven <= 3) printf("  round %d: %zu draws of %.0f us, %zu parts wanted: %s\n", round, whole.shots.size(), us, want, sizes(after).c_str()); }
+    }
+    printf("  %zu draws, %zu parts\n", drawn, parts);
+    check(std::to_string(rounds) + " random passes: the same state at every draw", !bad);
+    check("as many parts as the time asks for", !uneven);
+    check(sMode == 1 ? "enough is cut to prove something" : "nothing is cut", sMode == 1 ? parts > 2u * (unsigned)rounds : parts == (unsigned)rounds);
+}
+static void cases(void) {
+    printf("== which passes, and where\n");
+    const bool on = sMode == 1;
+    const auto one = [&](const char *what, float us, size_t parts, const std::function<void(void)> &body, MTLRenderPassDescriptor *(^rp)(void) = nil) {
+        Seen whole, after;
+        twice(us, body, whole, after, rp);
+        const std::string d = compare(whole, after);
+        const bool ok = whole.parts.size() == 1 && after.parts.size() == (on ? parts : 1) && d.empty();
+        if (!ok) printf("  whole %s, then %s; %s\n", sizes(whole).c_str(), sizes(after).c_str(), d.c_str());
+        check(what, ok);
+        return after;
+    };
+    const Seen even = one("100 draws of 0.2 ms: five parts", 200, 5, [] { pass([](Enc e) { plainDraws(e, 100); }); });
+    check("of the same length", !on || even.parts == std::vector<size_t>(5, 20));
+    one("100 draws of 0.05 ms: short, whole", 50, 1, [] { pass([](Enc e) { plainDraws(e, 100); }); });
+    one("no more than eight parts", 2000, 8, [] { pass([](Enc e) { plainDraws(e, 100); }); });
+    one("a small target: whole", 200, 1, [] { pass([](Enc e) { plainDraws(e, 100); }, targets(small, smallDeep)); }, ^{ return targets(small, smallDeep); });
+    one("several samples, if the driver has them: whole", 200, nm_v2_host_test_texture_hw_sample_count(many) > 1 ? 1 : 5, [] { pass([](Enc e) { [e setRenderPipelineState:samplePipe]; for (int i = 0; i < 100; ++i) [e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:i vertexCount:3]; }, targets(many, manyDeep)); },
+        ^{ return targets(many, manyDeep); });
+    one("a parallel encoder: whole", 200, 1, [] {
+        id<MTLCommandBuffer> cb = [queue commandBuffer];
+        id<MTLParallelRenderCommandEncoder> p = [cb parallelRenderCommandEncoderWithDescriptor:targets(color, deep)];
+        for (int i = 0; i < 2; ++i) { Enc e = [p renderCommandEncoder]; plainDraws(e, 50); [e endEncoding]; }
+        [p endEncoding]; [cb commit]; [cb waitUntilCompleted]; });
+    const Seen reads = one("the target is read from draw 50 on: only cut before", 200, 3, [] { pass([](Enc e) { plainDraws(e, 50); [e setRenderPipelineState:fetching]; for (int i = 0; i < 50; ++i) [e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3]; }); });
+    check("the reading draws stay together", !on || (reads.parts.size() == 3 && reads.parts[2] == 60));
+    // A pass that can count pixels: the host cannot write its command stream, the batches tell.
+    calm();
+    id<MTLBuffer> counts = [dev newBufferWithLength:256 options:0];
+    uint32_t most = 0;
+    for (int i = 0; i < 3; ++i) {
+        MTLRenderPassDescriptor *rp = targets(color, deep);
+        rp.visibilityResultBuffer = counts;
+        nm_v2_test_us_per_draw(200);
+        nm_v2_test_forget_batches();
+        pass([](Enc e) { [e setVisibilityResultMode:MTLVisibilityResultModeCounting offset:0]; plainDraws(e, 100); }, rp);
+        most = std::max(most, batches());
+    }
+    check("pixels are counted: whole", most == 1);
+    printf("== several passes in one command buffer\n");
+    const auto two = [](int a, int b) { return [=] {
+        id<MTLCommandBuffer> cb = [queue commandBuffer];
+        for (int n : {a, b}) { Enc e = [cb renderCommandEncoderWithDescriptor:targets(color, deep)]; plainDraws(e, n); [e endEncoding]; }
+        [cb commit]; [cb waitUntilCompleted];
+        if (cb.status != MTLCommandBufferStatusCompleted) check("completed", false); }; };
+    const Seen tail = one("a short one and a long one", 100, 3, two(20, 100));
+    printf("  %s\n", sizes(tail).c_str());
+    const Seen edge = one("two of a part each: cut between them", 100, 2, two(43, 45));
+    check("exactly between them", !on || edge.parts == std::vector<size_t>({43, 45}));
+    Seen longs = one("two long ones", 100, 4, two(90, 90));
+    printf("  %s\n", sizes(longs).c_str());
+    printf("== the command buffer\n");
+    calm();
+    nm_v2_test_us_per_draw(200);
+    pass([](Enc e) { plainDraws(e, 100); });
+    (void)stats();
+    __block int done = 0, scheduled = 0;
+    id<MTLSharedEvent> event = [dev newSharedEvent];
+    id<MTLCommandBuffer> cb = [queue commandBuffer];
+    [cb addScheduledHandler:^(id<MTLCommandBuffer>) { ++scheduled; }];
+    [cb addCompletedHandler:^(id<MTLCommandBuffer>) { ++done; }];
+    nm_v2_test_forget_batches();
+    Enc e = [cb renderCommandEncoderWithDescriptor:targets(color, deep)];
+    plainDraws(e, 100);
+    [e endEncoding];
+    [cb encodeSignalEvent:event value:7];
+    [cb commit];
+    [cb waitUntilCompleted];
+    for (int i = 0; i < 200 && !done; ++i) usleep(1000);
+    const std::vector<uint64_t> s = stats();
+    printf("  %u parts; measured %llu long %llu cut %llu cuts %llu refused %llu submissions %llu; a cut %.1f us, a submission %.1f us\n", batches(), s[kMeasured], s[kLong], s[kCut], s[kCuts],
+           s[kRefused], s[kCommits], s[kCuts] ? s[kCutNs] / 1e3 / s[kCuts] : 0, s[kCommits] ? s[kCommitNs] / 1e3 / s[kCommits] : 0);
+    check("one command buffer: completed once, no error", cb.status == MTLCommandBufferStatusCompleted && !cb.error && done == 1 && scheduled == 1);
+    check("the counters", on ? s[kLong] == 1 && s[kCut] == 1 && s[kCuts] == 4 && s[kCommits] == 5 && s[kMeasured] == 5 && !s[kRefused] : !s[kCuts] && !s[kCommits] && s[kMeasured] == (sMode == 2));
+}
+
+static id<MTLRenderPipelineState> pipeline(const char *name, uint32_t flags, uint32_t fetches, uint64_t textures, bool blend, NSUInteger samples = 1, bool corners = false) {
+    MTLRenderPipelineDescriptor *d = [MTLRenderPipelineDescriptor new];
+    d.vertexFunction = nm_v2_host_test_make_reflected_fn(dev, "vs", MTLFunctionTypeVertex, nullptr, 0u, NO);
+    d.fragmentFunction = nm_v2_host_test_make_reflected_fn(dev, name, MTLFunctionTypeFragment, nullptr, 0u, NO);
+    nm_v2_host_test_set_shader(d.vertexFunction, nullptr, 1u, 0u, 0ULL);
+    nm_v2_host_test_set_vertex_reads(d.vertexFunction, 3u, 0u, 64u, 0u);
+    nm_v2_host_test_set_shader(d.fragmentFunction, nullptr, flags, fetches, textures);
+    d.rasterSampleCount = samples;
+    if (corners) {
+        d.vertexDescriptor = [MTLVertexDescriptor vertexDescriptor];
+        d.vertexDescriptor.attributes[0].format = MTLVertexFormatFloat4;
+        d.vertexDescriptor.attributes[0].bufferIndex = 2;
+        d.vertexDescriptor.layouts[2].stride = 16;
+    }
+    d.colorAttachments[0].pixelFormat = MTLPixelFormatBGRA8Unorm;
+    d.colorAttachments[0].blendingEnabled = blend;
+    d.colorAttachments[0].sourceRGBBlendFactor = MTLBlendFactorBlendColor;
+    d.colorAttachments[0].destinationRGBBlendFactor = MTLBlendFactorOneMinusSourceAlpha;
+    d.depthAttachmentPixelFormat = d.stencilAttachmentPixelFormat = MTLPixelFormatDepth32Float_Stencil8;
+    NSError *e = nil;
+    id<MTLRenderPipelineState> p = [dev newRenderPipelineStateWithDescriptor:d error:&e];
+    if (!p) { printf("FAIL: pipeline: %s\n", e.description.UTF8String); exit(1); }
+    return p;
+}
+static id<MTLTexture> target(MTLPixelFormat f, NSUInteger size, NSUInteger samples = 1) {
+    MTLTextureDescriptor *t = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:f width:size height:size mipmapped:NO];
+    t.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+    t.storageMode = MTLStorageModePrivate;
+    if (samples > 1) { t.textureType = MTLTextureType2DMultisample; t.sampleCount = samples; }
+    return [dev newTextureWithDescriptor:t];
+}
+int main(int argc, char **argv) {
+    @autoreleasepool {
+        setvbuf(stdout, nullptr, _IOLBF, 0);
+        setenv("NATIVE_METAL_PREFER_SYSMEM_1X", "1", 1);  // as on iOS; what is drawn in tiles the phone never cuts, and the mock GPU does not know
+        const char *mode = getenv("NATIVE_METAL_CUT_PASSES");
+        sMode = mode ? atoi(mode) : 0;
+        if (sMode >= 1000) sMode = 1;
+        printf("NATIVE_METAL_CUT_PASSES=%s\n", mode ?: "");
+        dev = nm_v2_create_host_test_device();
+        queue = [dev newCommandQueue];
+        color = target(MTLPixelFormatBGRA8Unorm, N); deep = target(MTLPixelFormatDepth32Float_Stencil8, N);
+        small = target(MTLPixelFormatBGRA8Unorm, 512); smallDeep = target(MTLPixelFormatDepth32Float_Stencil8, 512);
+        many = target(MTLPixelFormatBGRA8Unorm, N, 4); manyDeep = target(MTLPixelFormatDepth32Float_Stencil8, N, 4);
+        for (auto &p : pictures) p = target(MTLPixelFormatBGRA8Unorm, 64);
+        for (int i = 0; i < 2; ++i) { MTLSamplerDescriptor *d = [MTLSamplerDescriptor new]; d.minFilter = i ? MTLSamplerMinMagFilterLinear : MTLSamplerMinMagFilterNearest; samplers[i] = [dev newSamplerStateWithDescriptor:d]; }
+        const uint32_t kNoSideEffects = 1u << 23;  // NM_AIR_REFL_FS_NO_SIDE_EFFECTS
+        pipes = {pipeline("plain", kNoSideEffects, 0, 0, false), pipeline("blend", kNoSideEffects, 0, 0, true), pipeline("picture", kNoSideEffects, 0, 3, true), pipeline("pictures", kNoSideEffects, 0, 15, false),
+                 pipeline("corners", kNoSideEffects, 0, 0, false, 1, true), pipeline("corners and pictures", kNoSideEffects, 0, 5, true, 1, true)};
+        fetching = pipeline("fetch", kNoSideEffects, 1, 0, false);
+        samplePipe = pipeline("samples", kNoSideEffects, 0, 0, false, 4);
+        for (int i = 0; i < 6; ++i) {
+            MTLDepthStencilDescriptor *d = [MTLDepthStencilDescriptor new];
+            d.depthCompareFunction = i % 2 ? MTLCompareFunctionLess : MTLCompareFunctionAlways;
+            d.depthWriteEnabled = i % 3 == 1;
+            if (i > 1) { d.frontFaceStencil.depthStencilPassOperation = (MTLStencilOperation)i; d.backFaceStencil.stencilCompareFunction = (MTLCompareFunction)i; d.frontFaceStencil.readMask = 0x7f; }
+            tests.push_back([dev newDepthStencilStateWithDescriptor:d]);
+        }
+        vertices = [dev newBufferWithLength:1 << 16 options:0]; indices = [dev newBufferWithLength:4096 options:0]; arguments = [dev newBufferWithLength:256 options:0];
+        for (int i = 0; i < 1 << 14; ++i) ((float *)vertices.contents)[i] = i;
+        for (int i = 0; i < 2048; ++i) ((uint16_t *)indices.contents)[i] = (uint16_t)(i % 300);
+        const MTLDrawIndexedPrimitivesIndirectArguments ix = {6, 1, 0, 0, 0};
+        const MTLDrawPrimitivesIndirectArguments dr = {3, 1, 0, 0};
+        memcpy(arguments.contents, &ix, sizeof ix); memcpy((uint8_t *)arguments.contents + 32, &dr, sizeof dr);
+        cases();
+        randomPasses(argc > 1 ? atoi(argv[1]) : 300, argc > 2 ? (unsigned)atoi(argv[2]) : 1u);
+        printf(sFailed ? "%d FAILED\n" : "all passed\n", sFailed);
+    }
+    return sFailed ? 1 : 0;
+}

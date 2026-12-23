@@ -584,6 +584,36 @@ bool lrz_without_buffer(uint32_t size, bool load, bool stencil) {
 
 }  // namespace
 
+// nm_pm4_a740_pass_samples_arm: the time when the pass begins, after every other draw and when it ends, and not one command more. A tiled pass
+// has none. The batch after it is as before.
+bool times_in_a_pass(const Case &c) {
+    constexpr uint64_t to = 0x1E0000000ull;
+    const std::vector<Draw> draws = five(3u);
+    const std::vector<uint32_t> plain = emit(c, draws);
+    const NmPm4PassSamples ask[2] = {{77u, 2u, 40u, 8u, 0u, 0u}, {1u, 2u, 8u, 8u, 0u, 0u}};
+    nm_pm4_a740_pass_samples_arm(ask, 2u, to);
+    const std::vector<uint32_t> timed = emit(c, draws);
+    NmPm4PassSamples got[2] = {};
+    const bool taken = nm_pm4_a740_pass_samples_take(got, 2u) == 2u && !got[0].written;
+    const bool gone = emit(c, draws) == plain;
+    std::vector<uint32_t> without;
+    std::vector<std::pair<uint32_t, uint64_t>> at;  // draws before it, slot
+    uint32_t drawn = 0;
+    for (size_t i = 0; i < timed.size();) {
+        const uint32_t hdr = timed[i], op = hdr >> 28u == 7u ? (hdr >> 16u) & 0x7Fu : 0u;
+        const uint32_t cnt = hdr >> 28u == 4u ? (hdr & 0x7Fu) : (hdr & 0x7FFFu);
+        drawn += op == CP_DRAW_INDX_OFFSET;
+        const uint64_t va = op == CP_EVENT_WRITE7 && cnt == 3u ? timed[i + 2u] | static_cast<uint64_t>(timed[i + 3u]) << 32u : 0ull;
+        if (va >= to && va < to + 4096u) at.push_back({drawn, (va - to) / 8u});
+        else without.insert(without.end(), timed.begin() + static_cast<ptrdiff_t>(i), timed.begin() + static_cast<ptrdiff_t>(i + 1u + cnt));
+        i += 1u + cnt;
+    }
+    const std::vector<std::pair<uint32_t, uint64_t>> want = c.gmem ? std::vector<std::pair<uint32_t, uint64_t>>{} : std::vector<std::pair<uint32_t, uint64_t>>{{0u, 8u}, {2u, 9u}, {4u, 10u}, {5u, 11u}};
+    const bool pass = taken && gone && at == want && without == plain && got[1].written == want.size() && (c.gmem || got[1].drawn == 5u);
+    std::printf("%s %s: %zu times in the pass, %u draws\n", pass ? "PASS" : "FAIL", c.name, at.size(), got[1].drawn);
+    return pass;
+}
+
 int main() {
     auto env = [](const char *n) { const char *e = std::getenv(n); return e ? e[0] : '\0'; };
     const int rule = env("NATIVE_METAL_A810_FB_ORDER") == '0' ? 2 : env("NATIVE_METAL_A810_FB_BARRIERS") == '1' ? 1 : 0;
@@ -616,6 +646,7 @@ int main() {
     if (rule == 0) for (uint32_t limit : {0u, 1u, 48u, 64u, 100000u}) ok = random_passes(limit) && ok;
     nm_pm4_a740_set_loose_shapes(0u);
     for (const auto &x : t) {
+        ok = times_in_a_pass(x.c) && ok;
         const auto words = emit(x.c, five(96u));
         const auto got = scan(words);
         ok = stamps_and_scissor(x.c, words) && ok;

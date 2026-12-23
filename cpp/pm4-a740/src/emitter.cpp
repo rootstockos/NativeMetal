@@ -282,6 +282,44 @@ bool fb_adapt_has_sig(const uint64_t *arr, uint32_t count, uint64_t sig) {
     return false;
 }
 
+// nm_pm4_a740_pass_samples_arm.
+struct PassSampleState {
+    NmPm4PassSamples passes[8]{};
+    uint32_t count = 0u;
+    uint64_t ts_va = 0ULL;
+    NmPm4PassSamples *open = nullptr;
+    NmEmitStatus write(IbWriter &writer) {
+        NmEmitStatus st = writer.ensure_budget(4u, 0u, 0u, 0u);
+        if (st != NM_EMIT_OK) return st;
+        // As Mesa's write_timestamp for vkCmdWriteTimestamp (tu_device.cc).
+        const auto ev = CP_EVENT_WRITE7_0(.event = RB_DONE_TS, .write_src = EV_WRITE_ALWAYSON, .write_dst = EV_DST_RAM, .write_enabled = true);
+        const uint64_t to = ts_va + 8ULL * (open->first_slot + open->written);
+        const uint32_t pkt[3] = {static_cast<uint32_t>(ev.value), static_cast<uint32_t>(to & 0xFFFFFFFFu), static_cast<uint32_t>(to >> 32)};
+        st = writer.emit_pkt7(CP_EVENT_WRITE7, pkt, 3);
+        if (st == NM_EMIT_OK) ++open->written;
+        return st;
+    }
+    NmEmitStatus begin(IbWriter &writer, uint32_t pass_id) {
+        open = nullptr;
+        for (uint32_t i = 0u; i < count; ++i) {
+            if (passes[i].pass_id == pass_id && !passes[i].written) open = &passes[i];
+        }
+        return open ? write(writer) : NM_EMIT_OK;
+    }
+    NmEmitStatus draw(IbWriter &writer) {
+        if (__builtin_expect(!open, 1)) return NM_EMIT_OK;
+        const bool due = ++open->drawn % open->stride == 0u && open->written + 1u < open->max_slots;
+        return due ? write(writer) : NM_EMIT_OK;
+    }
+    NmEmitStatus end(IbWriter &writer) {
+        if (__builtin_expect(!open, 1)) return NM_EMIT_OK;
+        const NmEmitStatus st = write(writer);
+        open = nullptr;
+        return st;
+    }
+};
+thread_local PassSampleState t_samples;
+
 // Which colour attachments a render pass binds: bit i set when colors[i] has a pixel format (Metal allows a nil texture at
 // an index a pipeline still writes; Apple GPUs drop those writes, and the RB here would write through a zero MRT base).
 template <class RenderPass>
@@ -3978,7 +4016,11 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
 
         switch (cmd.opcode) {
             case NM_CMD_NOP: {
-                if (is_removed_draw(cmd)) break;
+                if (is_removed_draw(cmd)) {
+                    st = t_samples.draw(writer);
+                    if (st != NM_EMIT_OK) return st;
+                    break;
+                }
                 st = writer.ensure_budget(2, 0, 0, 0);
                 if (st != NM_EMIT_OK) return st;
                 const uint32_t nop_word = 0;
@@ -7776,6 +7818,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                                 }
                             }
                             if (!cur_pass_oq.slots.empty()) est_dw += 8ULL * facts.draws;
+                            if (t_samples.count) est_dw += 256ULL;
                             const uint32_t est_dw32 =
                                 (est_dw > UINT32_MAX) ? UINT32_MAX : static_cast<uint32_t>(est_dw);
                             st = writer.prepare_segment_for_pass(
@@ -7810,6 +7853,8 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                         st = writer.add_bo_ref(limits.oq_scratch_token);
                         if (st != NM_EMIT_OK) return st;
                     }
+                    st = t_samples.begin(writer, pass_id);
+                    if (st != NM_EMIT_OK) return st;
                     uint32_t prof_sys_start = UINT32_MAX;
                     if (prof_is_armed() && t_prof.entries.size() < 512u) {
                         st = emit_prof_ts(writer, prof_sys_start);
@@ -8165,6 +8210,8 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                 }
                 st = emit_sysmem_render_pass_end(writer);
                 if (st != NM_EMIT_OK) return st;
+                st = t_samples.end(writer);
+                if (st != NM_EMIT_OK) return st;
                 if (!cur_pass_oq.slots.empty()) {
                     st = emit_oq_epilogue(writer, limits.oq_scratch_va, cur_pass_oq.vis_buf_va,
                                           cur_pass_oq.vis_accumulate, cur_pass_oq.slots.data(),
@@ -8241,6 +8288,11 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                 }
                 st = emit_render_pass_inner_cmd(writer, ci, false, cur_pass_state);
                 if (st != NM_EMIT_OK) return st;
+                if (cmd.opcode == NM_CMD_DRAW_PRIMITIVES || cmd.opcode == NM_CMD_DRAW_INDEXED_PRIMITIVES ||
+                    cmd.opcode == NM_CMD_DRAW_PRIMITIVES_INDIRECT || cmd.opcode == NM_CMD_DRAW_INDEXED_PRIMITIVES_INDIRECT) {
+                    st = t_samples.draw(writer);
+                    if (st != NM_EMIT_OK) return st;
+                }
                 break;
             }
 
@@ -11899,5 +11951,28 @@ uint32_t nm_pm4_a740_linear_fb_adapt_take(NmPm4LinearFbProbeEntry *out_probes, u
     st.open_probe_idx = -1;
     st.probe_count = 0u;
     return valid_n;
+}
+
+void nm_pm4_a740_pass_samples_arm(const NmPm4PassSamples *passes, uint32_t count, uint64_t ts_va) {
+    auto &s = nm::pm4::t_samples;
+    s.open = nullptr;
+    s.ts_va = ts_va;
+    s.count = 0u;
+    if (!passes || !ts_va) return;
+    for (uint32_t i = 0u; i < count && s.count < 8u; ++i) {
+        if (!passes[i].stride || passes[i].max_slots < 2u) continue;
+        s.passes[s.count] = passes[i];
+        s.passes[s.count].drawn = s.passes[s.count].written = 0u;
+        ++s.count;
+    }
+}
+
+uint32_t nm_pm4_a740_pass_samples_take(NmPm4PassSamples *out, uint32_t max_passes) {
+    auto &s = nm::pm4::t_samples;
+    const uint32_t n = std::min(s.count, max_passes);
+    if (out && n) std::memcpy(out, s.passes, n * sizeof *out);
+    s.count = 0u;
+    s.open = nullptr;
+    return out ? n : 0u;
 }
 } // extern "C"
