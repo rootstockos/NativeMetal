@@ -7,7 +7,7 @@ The test binary links:
   * the pm4-a740 sources,
   * NativeAdrenoMetalV2.mm compiled with `-DNM_V2_HOST_TEST=1 -DNM_V2_NO_AIR_COMPILER=1`,
   * objc/NativeAdrenoMetalV2/tests/nmv2_objc_runtime_test.mm, and in programs of their own nmv2_screen_surface_test.mm,
-    nmv2_atlas_test.mm, nmv2_xr10_test.mm, nmv2_cut_test.mm, nmv2_drop_hidden_test.mm and nmv2_repeats_test.mm
+    nmv2_atlas_test.mm, nmv2_xr10_test.mm, nmv2_video_test.mm, nmv2_cut_test.mm, nmv2_drop_hidden_test.mm and nmv2_repeats_test.mm
     (these two also need this Mac's own GPU),
 against the host SDK's Metal.framework, so no Adreno hardware or kernel extension is needed.
 
@@ -149,7 +149,7 @@ def main() -> int:
 
         # Their own processes, and by their name the render server. How passes are drawn depends on the chip, so one is built for the A810.
         *objs, runtime_obj, screen_obj = compile_all("a740", ["nmv2_objc_runtime_test.mm", "nmv2_screen_surface_test.mm"], [])
-        *drop_objs, drop_obj, atlas_obj, xr10_obj, repeats_obj, cut_obj = compile_all("a810", ["nmv2_drop_hidden_test.mm", "nmv2_atlas_test.mm", "nmv2_xr10_test.mm", "nmv2_repeats_test.mm", "nmv2_cut_test.mm"], ["-DNM_PM4_CHIP=A8XX", "-DNM_DEFAULT_CHIP_ID=0x44010000u"])
+        *drop_objs, drop_obj, atlas_obj, xr10_obj, repeats_obj, cut_obj, video_obj = compile_all("a810", ["nmv2_drop_hidden_test.mm", "nmv2_atlas_test.mm", "nmv2_xr10_test.mm", "nmv2_repeats_test.mm", "nmv2_cut_test.mm", "nmv2_video_test.mm"], ["-DNM_PM4_CHIP=A8XX", "-DNM_DEFAULT_CHIP_ID=0x44010000u"])
 
         mesa_libs: list[str] = []
         if with_air:
@@ -185,6 +185,7 @@ def main() -> int:
         for name, test_objs in (("backboardd", [screen_obj, *objs]), ("drop/backboardd", [drop_obj, *drop_objs]),
                                 ("nmv2_atlas_test", [atlas_obj, *drop_objs]),
                                 ("nmv2_xr10_test", [xr10_obj, *drop_objs]),
+                                ("nmv2_video_test", [video_obj, *drop_objs]),
                                 ("nmv2_repeats_test", [repeats_obj, *drop_objs]),
                                 ("nmv2_cut_test", [cut_obj, *drop_objs]),
                                 ("nmv2_objc_runtime_test", [runtime_obj, *objs])):

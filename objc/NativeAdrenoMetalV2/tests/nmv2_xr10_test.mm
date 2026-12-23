@@ -149,15 +149,15 @@ static void touch(uint64_t va, uint64_t bytes, bool write, int who) {
     }
 }
 
-struct Image { uint64_t va; uint32_t w, h, format, pitch; bool linear; };
+struct Image { uint64_t va; uint32_t w, h, format, pitch; bool linear; uint32_t channels = 0; };
 static bool sTiles;                       // a pass used the memory for tiles
 static std::vector<std::string> sLog;    // what happened, in order
 static Color sFill = {{0, 0, 0, 0}};     // what the test's own compute shader writes
 static Image image(uint64_t descriptor) {
     const uint32_t *d = (const uint32_t *)at(descriptor, 64);
-    return {d[0] | (uint64_t)(d[1] & 0x1ffff) << 32, d[2] & 0x7fff, d[2] >> 15 & 0x7fff, d[3] & 0xff, d[6] >> 3 & 0x1fffff, !(d[4] & 3)};
+    return {d[0] | (uint64_t)(d[1] & 0x1ffff) << 32, d[2] & 0x7fff, d[2] >> 15 & 0x7fff, d[3] & 0xff, d[6] >> 3 & 0x1fffff, !(d[4] & 3), d[3] >> 10 & 0xfff};
 }
-static const uint32_t kR32 = 0x4b, kRgba16 = 0x63, kHalf = 0x62;
+static const uint32_t kR32 = 0x4b, kRgba16 = 0x63, kHalf = 0x62, kBytes = 0x30;
 static std::string name(uint64_t va) { const auto it = sSpace->names.find(va); return it == sSpace->names.end() ? "?" : it->second; }
 static uint32_t size(uint32_t format) { return format == kHalf || format == kRgba16 || (format >= 0x60 && format <= 0x64) ? 8 : 4; }
 static uint8_t *pixel(const Image &i, uint32_t x, uint32_t y, bool write, int who) {
@@ -166,14 +166,22 @@ static uint8_t *pixel(const Image &i, uint32_t x, uint32_t y, bool write, int wh
     return at(va, size(i.format));
 }
 static Color halves(const uint8_t *p) { uint16_t h[4]; memcpy(h, p, 8); return {{whole(h[0]), whole(h[1]), whole(h[2]), whole(h[3])}}; }
+static Color unorm(const uint8_t *p) { return {{(float)p[0] / 255, (float)p[1] / 255, (float)p[2] / 255, (float)p[3] / 255}}; }
+static Color turned(const Color &c, uint32_t channels) {   // the channels as the descriptor of the texture names them
+    Color o;
+    for (int k = 0; k < 4; ++k) { const uint32_t w = channels >> 3 * k & 7; o.c[k] = !w ? c.c[k] : w >= 3 ? c.c[w - 3] : w == 2 ? 1 : 0; }
+    return o;
+}
 static void setHalves(uint8_t *p, const Color &c) { uint16_t h[4]; for (int k = 0; k < 4; ++k) h[k] = (uint16_t)half(c.c[k]); memcpy(p, h, 8); }
 static void gpuOnly(const Image &i) {   // half floats: garbage until this command buffer writes them
     if (i.format != kHalf || find(sGpuOnly, i.va, 1)) return;
     sOwn.emplace_back((size_t)i.pitch * i.h, 0x7e);
     sGpuOnly[i.va] = {(uint64_t)i.pitch * i.h, sOwn.back().data()};
 }
+static bool (*sOther)(uint64_t shader, uint64_t set, uint32_t w, uint32_t h, const uint32_t *p);  // shaders of another test that uses this one's GPU
 static void dispatch(std::map<uint32_t, uint32_t> &r, const uint32_t *p) {
     const uint64_t base = (r[0xa9b4] | (uint64_t)r[0xa9b5] << 32) & 0x1ffffffffffffull, set = (r[0xa9e8] | (uint64_t)r[0xa9e9] << 32) & ~63ull;
+    if (sOther && sOther(base, set, r[0xa9d5], r[0xa9d7], p)) return;
     size_t k = 0;
     while (k < sSpace->kernels.size() && sSpace->kernels[k] != base) ++k;
     if (k == sSpace->kernels.size()) { if (k >= 5) { wrong("an unknown shader"); return; } sSpace->kernels.push_back(base); }
@@ -222,11 +230,11 @@ static void draw(std::map<uint32_t, uint32_t> &r, uint32_t vertices) {
     Image from = {};
     if (vertices >= 103) {
         from = image(((r[0xab0a] | (uint64_t)r[0xab0b] << 32) & ~63ull) + 64 * (32 + vertices - 103));
-        if (from.format != kHalf) { wrong("samples format " + std::to_string(from.format)); return; }
+        if (from.format != kHalf && from.format != kBytes) { wrong("samples format " + std::to_string(from.format)); return; }
     }
     sLog.push_back("draw" + (from.va ? " " + name(from.va) : std::string()));
     for (uint32_t y = y0; y <= y1; ++y) for (uint32_t x = x0; x <= x1; ++x) {
-        const Color c = from.va ? halves(pixel(from, x, y, false, kShader)) : sColors[vertices - 3];
+        const Color c = !from.va ? sColors[vertices - 3] : from.format == kBytes ? turned(unorm(pixel(from, x, y, false, kShader)), from.channels) : halves(pixel(from, x, y, false, kShader));
         uint8_t *t = pixel(to, x, y, true, kPass);
         Color was = halves(t);
         for (int k = 0; k < 4; ++k) if (mask >> k & 1) was.c[k] = c.c[k];
@@ -748,6 +756,7 @@ static void many(uint32_t width, uint32_t height, bool tiles) {
     log();
 }
 
+#ifndef NMV2_VIDEO_TEST
 int main(int argc, char **argv) {
     const bool off = argc > 1 && !strcmp(argv[1], "off");
     setenv("NM_MOCK_CHIP_ID", "44010000", 1);
@@ -789,3 +798,4 @@ int main(int argc, char **argv) {
     printf("%d failed\n", sFailed);
     return sFailed ? 1 : 0;
 }
+#endif
