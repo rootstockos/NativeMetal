@@ -633,6 +633,8 @@ pub struct CommandPlan {
     ops: Vec<PlannedOp>,
     arenas: PlanArenas,
     explicit_leases: ResourceLeaseSet,
+    /// What `use_resource` named. No command has it, so every part of a cut command buffer has to keep it alive.
+    uses: Vec<(NmResourceToken, u32)>,
     /// Per-render-pass `useResource:` / `useHeap:` declarations (#250.2) for exact self-feedback,
     /// UAV-write, and resolve-WAR hazard tracking across GMEM pass fusion.
     pass_use_resources: BTreeMap<u32, Vec<(NmResourceToken, u32)>>,
@@ -746,6 +748,7 @@ impl CommandPlan {
             ops: Vec::with_capacity(256),
             arenas: PlanArenas::default(),
             explicit_leases: ResourceLeaseSet::with_capacity(64, 16),
+            uses: Vec::new(),
             pass_use_resources: BTreeMap::new(),
             pass_visibility: Vec::new(),
             pass_separate_stencil: Vec::new(),
@@ -782,6 +785,7 @@ impl CommandPlan {
             ops: Vec::new(),
             arenas: PlanArenas::default(),
             explicit_leases: ResourceLeaseSet::default(),
+            uses: Vec::new(),
             pass_use_resources: BTreeMap::new(),
             pass_visibility: Vec::new(),
             pass_separate_stencil: Vec::new(),
@@ -840,6 +844,7 @@ impl CommandPlan {
         clear_and_cap(&mut self.ops);
         self.arenas.clear();
         self.explicit_leases.clear();
+        self.uses.clear();
         self.pass_use_resources.clear();
         self.pass_visibility.clear();
         self.pass_separate_stencil.clear();
@@ -1236,6 +1241,7 @@ impl CommandPlan {
 
         // Merge leases and pass-scoped metadata.
         self.explicit_leases.merge_from(&mut other.explicit_leases);
+        self.uses.append(&mut other.uses);
         for (pid, vec) in core::mem::take(&mut other.pass_use_resources) {
             // `pid >= 1` and `pass_bias = self.next_pass_id - 1`, so keys are strictly disjoint.
             let target_pid = pid + pass_bias;
@@ -1321,6 +1327,7 @@ impl CommandPlan {
     /// Rule 3: Explicit `useResource` / `useHeap` residency declaration.
     pub fn use_resource(&mut self, token: NmResourceToken, access_mask: u32) {
         self.explicit_leases.add(token, access_mask & 0xFFFF);
+        self.uses.push((token, access_mask & 0xFFFF));
         if (access_mask & USE_RESOURCE_LEASE_ONLY) != 0 {
             return;
         }
@@ -2744,9 +2751,15 @@ impl CommandPlan {
         Ok(())
     }
 
-    /// Adds the leases of `other` to this plan's: the halves of a command buffer keep alive what the whole one would have.
-    pub fn lease_like(&mut self, other: &Self) {
-        for (token, access) in other.explicit_leases.iter() {
+    /// What was named by `use_resource`, with repetitions.
+    pub fn uses(&self) -> &[(NmResourceToken, u32)] {
+        &self.uses
+    }
+
+    /// Keeps alive what another part of the same command buffer named by `use_resource`: it may have meant this part too. What a command
+    /// of a part reads or writes that part has already, as every command leases its own.
+    pub fn lease_uses(&mut self, uses: &[(NmResourceToken, u32)]) {
+        for &(token, access) in uses {
             self.explicit_leases.add(token, access);
         }
     }
@@ -9983,6 +9996,11 @@ impl PreparedVecs {
 }
 
 impl PreparedInProcessBatch {
+    /// A command has something that was not leased.
+    pub fn has_unleased(&self) -> bool {
+        self.resources.len() > self.leases.len()
+    }
+
     /// Collect unique `SetGraphicsBindless` descriptor-pool BO tokens referenced by this batch
     /// (typically 1..4 arena BOs) that are also present in `self.leases` (so their CPU mappings
     /// remain safely pinned if `dedup_graphics_bindless_by_content` runs unlocked in Phase 2).
@@ -13569,9 +13587,15 @@ mod occlusion_query_tests {
         two.draw_primitives(PrimitiveType::TriangleList, 0, 3, 1, 0).unwrap();
         two.end_render_pass().unwrap();
         assert_eq!(two.take_watches().iter().map(|w| (w.kind, w.first_draw, w.draws, w.goes_on)).collect::<Vec<_>>(), [(9, 0, 1, false)]);
-        // The first part keeps alive what only the second one uses, and the other way round.
-        one.lease_like(&two);
-        assert!(one.lease_tokens().any(|t| t.id == color.id));
+        // A part keeps alive what `use_resource` named in another one, but not what only the other one's commands use.
+        let named = reg_buf(&mut reg, 11, 4096);
+        two.use_resource(named, ACCESS_READ | USE_RESOURCE_LEASE_ONLY);
+        assert_eq!(two.uses(), [(named, ACCESS_READ)]);
+        one.lease_uses(two.uses());
+        let has = |p: &CommandPlan, t: NmResourceToken| p.lease_tokens().any(|h| h == t);
+        assert!(has(&one, named) && has(&one, buf) && has(&two, color) && !has(&two, buf));
+        two.reset_for_reuse(86, BackendKind::XnuAdreno, 0, 0);
+        assert!(two.uses().is_empty());
     }
 
     #[test]

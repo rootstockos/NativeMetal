@@ -4427,16 +4427,26 @@ static void nm_v2_cut_note(NmV2Device *dev) {
     const uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
     uint64_t sent = sSentAt.load(std::memory_order_relaxed);
     if (now - sent < 1000000000ULL || !sSentAt.compare_exchange_strong(sent, now, std::memory_order_relaxed)) return;
-    static const char *const kNames[13] = {"measured", "long", "cut", "cuts", "refused", "cutus", "parts", "partus", "unseen", "small", "first", "short", "whole"};
-    uint64_t n[13] = {};
+    static const char *const kNames[19] = {"measured", "long", "cut", "cuts", "refused", "cutus", "parts", "partus", "unseen", "small", "first", "short", "whole",
+                                            "empty", "tiled", "differs", "odd", "noroom", "unleased"};
+    uint64_t n[19] = {};
     if (dev) nm_v2_cut_stats(dev, n);
     n[5] /= 1000ULL; n[7] /= 1000ULL;
     char row[640];
     int len = snprintf(row, sizeof row, "cuts %llu", (unsigned long long)(now / 1000000ULL));
-    for (uint32_t i = 0; i < 13u && len < (int)sizeof row; ++i) len += snprintf(row + len, sizeof row - (size_t)len, " %s %llu", kNames[i], (unsigned long long)n[i]);
+    for (uint32_t i = 0; i < 19u && len < (int)sizeof row; ++i) len += snprintf(row + len, sizeof row - (size_t)len, " %s %llu", kNames[i], (unsigned long long)n[i]);
     for (uint32_t i = 0; i < kNMV2CutReasons && len < (int)sizeof row; ++i)
         len += snprintf(row + len, sizeof row - (size_t)len, " %s %llu", kNMV2CutReasonNames[i], (unsigned long long)gNMV2CutReason[i].exchange(0ULL, std::memory_order_relaxed));
     os_log(OS_LOG_DEFAULT, "nmv2 %{public}s", row);
+    // What the commits cost the CPU, in µs: w whole ones with a large pass, p parts of cut ones, o the others.
+    static const char *const kCosts[16] = {"n", "main", "leases", "cmds", "all", "cpu", "lock", "pin", "plan", "write", "emit", "queue", "clean", "copy", "kernel", "after"};
+    uint64_t c[48] = {};
+    if (dev) nm_v2_commit_costs(dev, c);
+    char costs[900];
+    len = snprintf(costs, sizeof costs, "cuts %llu", (unsigned long long)(now / 1000000ULL));
+    for (uint32_t i = 0; i < 48u && len < (int)sizeof costs; ++i)
+        if (c[i - i % 16u]) len += snprintf(costs + len, sizeof costs - (size_t)len, " %c%s %llu", "wpo"[i / 16u], kCosts[i % 16u], (unsigned long long)(i % 16u < 4u ? c[i] : c[i] / 1000ULL));
+    os_log(OS_LOG_DEFAULT, "nmv2 %{public}s", costs);
 #else
     (void)dev;
 #endif
@@ -51442,7 +51452,7 @@ extern "C" BOOL nm_v2_host_test_split_pass(id<MTLRenderCommandEncoder> enc) {
     return nm_v2_batch_test_split_pass(e->_cmdBuf->_batch) == NM_V2_OK;
 }
 #endif
-extern "C" void nm_v2_host_test_cut_stats(id<MTLDevice> device, uint64_t out[13]) { nm_v2_cut_stats(nm_v2_state(device)->_dev, out); }
+extern "C" void nm_v2_host_test_cut_stats(id<MTLDevice> device, uint64_t out[19]) { nm_v2_cut_stats(nm_v2_state(device)->_dev, out); }
 extern "C" uint64_t nm_v2_host_test_cut_reason(const char *name) {  // and forgets it
     for (uint32_t i = 0; i < kNMV2CutReasons; ++i) if (!strcmp(name, kNMV2CutReasonNames[i])) return gNMV2CutReason[i].exchange(0ULL);
     return ~0ULL;

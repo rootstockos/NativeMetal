@@ -423,14 +423,26 @@ fn sampler_buffer(d: &NmV2Device, g: &mut DeviceInner, as_gen: u64) -> Option<u6
     }
 }
 
-fn learn_pass(d: &NmV2Device, watch: &metal_plan::PassWatch, curve: Option<Vec<(u32, f32)>>) {
-    let Some(curve) = curve else {
-        d.cut_stats.unsampled.fetch_add(1, Ordering::Relaxed);
-        return;
+fn learn_pass(d: &NmV2Device, watch: &metal_plan::PassWatch, curve: Result<Vec<(u32, f32)>, Unseen>) {
+    let curve = match curve {
+        Ok(curve) => curve,
+        Err(why) => {
+            d.cut_stats.unsampled.fetch_add(1, Ordering::Relaxed);
+            match why {
+                Unseen::Tiled => &d.cut_stats.tiled,
+                Unseen::Differs => &d.cut_stats.differs,
+                Unseen::Odd => &d.cut_stats.odd,
+            }
+            .fetch_add(1, Ordering::Relaxed);
+            return;
+        }
     };
     if let Ok(mut costs) = d.pass_costs.lock() {
         costs.add(watch, &curve);
         d.cut_stats.measured.fetch_add(1, Ordering::Relaxed);
+        if watch.draws == 0 {
+            d.cut_stats.empty.fetch_add(1, Ordering::Relaxed);
+        }
     }
 }
 
@@ -471,21 +483,35 @@ fn sample_requests(watches: &[metal_plan::PassWatch], block: u32) -> Vec<NmPm4Pa
     out
 }
 
-/// What the GPU wrote for one pass, as (draws, µs since it began). None: it was not drawn directly, or is not the pass that was asked for.
-fn sample_curve(watch: &metal_plan::PassWatch, s: &NmPm4PassSamples, ticks: &[u64]) -> Option<Vec<(u32, f32)>> {
-    if s.written < 2 || s.drawn != watch.draws || s.drawn == 0 {
-        return None;
+/// Why nothing was learned from a pass.
+#[derive(Debug, PartialEq)]
+enum Unseen {
+    /// It was not drawn directly, or not at all.
+    Tiled,
+    /// It has another number of draws than the one asked for.
+    Differs,
+    /// The times make no sense.
+    Odd,
+}
+
+/// What the GPU wrote for one pass, as (draws, µs since it began). A pass without draws has one entry with what its loads took.
+fn sample_curve(watch: &metal_plan::PassWatch, s: &NmPm4PassSamples, ticks: &[u64]) -> Result<Vec<(u32, f32)>, Unseen> {
+    if s.drawn != watch.draws && s.written >= 2 {
+        return Err(Unseen::Differs);
     }
-    let t = ticks.get(s.first_slot as usize..(s.first_slot + s.written) as usize)?;
+    if s.written < 2 {
+        return if watch.draws == 0 { Ok(vec![(0, 0.0)]) } else { Err(Unseen::Tiled) };
+    }
+    let t = ticks.get(s.first_slot as usize..(s.first_slot + s.written) as usize).ok_or(Unseen::Odd)?;
     let mut out = Vec::with_capacity(t.len());
     for (i, &now) in t.iter().enumerate().skip(1) {
         let draws = if i + 1 == t.len() { s.drawn } else { i as u32 * s.stride };
         if out.last().is_some_and(|&(d, _)| d == draws) {
             out.pop(); // the last sample after a draw, and then the end of the pass
         }
-        out.push((draws, now.checked_sub(t[0])? as f32 / 19.2));
+        out.push((draws, now.checked_sub(t[0]).ok_or(Unseen::Odd)? as f32 / 19.2));
     }
-    Some(out)
+    Ok(out)
 }
 
 /// For `nm_v2_cut_stats`, in its order.
@@ -504,6 +530,89 @@ struct CutStats {
     first: AtomicU64,
     short: AtomicU64,
     whole: AtomicU64,
+    empty: AtomicU64,
+    tiled: AtomicU64,
+    differs: AtomicU64,
+    odd: AtomicU64,
+    no_room: AtomicU64,
+    unleased: AtomicU64,
+}
+
+/// What a commit costs the CPU, in the order `nm_v2_commit_costs` tells it.
+#[derive(Clone, Copy)]
+enum CommitStep {
+    Lock,
+    Pin,
+    Plan,
+    Write,
+    Emit,
+    Queue,
+    Clean,
+    Copy,
+    Kernel,
+    After,
+}
+const COMMIT_STEPS: usize = 10;
+/// Commits, how many of them on the main thread, buffers and textures, commands, ns by the clock, ns the thread was running; then the steps.
+const COMMIT_COSTS: usize = 6 + COMMIT_STEPS;
+
+/// Of command buffers with a large pass sent whole, of parts of cut ones, and of all others. Only while passes are being measured.
+#[derive(Default)]
+struct CommitCosts {
+    on: std::sync::atomic::AtomicBool,
+    sums: [[AtomicU64; COMMIT_COSTS]; 3],
+}
+
+struct CommitClock {
+    at: Option<std::time::Instant>,
+    cpu: u64,
+    ns: [u64; COMMIT_STEPS],
+}
+impl CommitClock {
+    fn start(costs: &CommitCosts) -> Self {
+        let on = costs.on.load(Ordering::Relaxed);
+        Self { at: on.then(std::time::Instant::now), cpu: if on { thread_cpu_ns() } else { 0 }, ns: [0; COMMIT_STEPS] }
+    }
+    fn lap(&mut self, step: CommitStep) {
+        if let Some(at) = &mut self.at {
+            let now = std::time::Instant::now();
+            self.ns[step as usize] += now.duration_since(*at).as_nanos() as u64;
+            *at = now;
+        }
+    }
+    fn done(mut self, costs: &CommitCosts, of: usize, leases: usize, commands: usize) {
+        self.lap(CommitStep::After);
+        if self.at.is_none() {
+            return;
+        }
+        let head = [1, u64::from(on_main_thread()), leases as u64, commands as u64, self.ns.iter().sum(), thread_cpu_ns().saturating_sub(self.cpu)];
+        for (sum, v) in costs.sums[of].iter().zip(head.into_iter().chain(self.ns)) {
+            sum.fetch_add(v, Ordering::Relaxed);
+        }
+    }
+}
+
+#[cfg(any(target_os = "macos", target_os = "ios"))]
+fn thread_cpu_ns() -> u64 {
+    unsafe extern "C" {
+        fn clock_gettime_nsec_np(clock: u32) -> u64;
+    }
+    unsafe { clock_gettime_nsec_np(16) } // CLOCK_THREAD_CPUTIME_ID
+}
+#[cfg(any(target_os = "macos", target_os = "ios"))]
+fn on_main_thread() -> bool {
+    unsafe extern "C" {
+        fn pthread_main_np() -> i32;
+    }
+    unsafe { pthread_main_np() != 0 }
+}
+#[cfg(not(any(target_os = "macos", target_os = "ios")))]
+fn thread_cpu_ns() -> u64 {
+    0
+}
+#[cfg(not(any(target_os = "macos", target_os = "ios")))]
+fn on_main_thread() -> bool {
+    false
 }
 
 #[repr(C)]
@@ -1490,6 +1599,7 @@ pub struct NmV2Device {
     /// What passes cost, for cutting long ones. Leaf lock.
     pass_costs: Mutex<metal_plan::PassCosts>,
     cut_stats: CutStats,
+    commit_costs: CommitCosts,
     /// The blocks of `PassSampler::bo` in use, one bit each.
     #[allow(dead_code)]
     sample_blocks: AtomicU32,
@@ -2033,6 +2143,7 @@ fn device_create_with_backend(backend: XnuAdrenoBackend<ActiveTransport>) -> *mu
         submit_seq_atomic: AtomicU64::new(0),
         pass_costs: Mutex::default(),
         cut_stats: CutStats::default(),
+        commit_costs: CommitCosts::default(),
         sample_blocks: AtomicU32::new(0),
         gpu_dirty_filter: Arc::clone(&gpu_dirty_filter),
         view_alias_filter: Arc::clone(&view_alias_filter),
@@ -11300,7 +11411,7 @@ fn batch_commit_parts(
             core::mem::take(&mut *c).parts
         };
         if parts.is_empty() {
-            return batch_commit_impl(dev, batch, import_seeds, out_fence_value);
+            return batch_commit_impl(dev, batch, import_seeds, false, out_fence_value);
         }
         unsafe { *out_fence_value = 0 };
         let began = std::time::Instant::now();
@@ -11309,11 +11420,12 @@ fn batch_commit_parts(
             let Ok(mut last) = b.plan.lock() else {
                 return NM_V2_ERR_FAULT;
             };
-            for p in &parts {
-                last.lease_like(p);
-            }
+            let mut uses: Vec<_> = parts.iter().chain([&*last]).flat_map(|p| p.uses().iter().copied()).collect();
+            uses.sort_unstable_by_key(|(t, access)| (t.id, t.generation, *access));
+            uses.dedup();
+            last.lease_uses(&uses);
             for p in &mut parts {
-                p.lease_like(&last);
+                p.lease_uses(&uses);
             }
             let first = core::mem::replace(&mut *last, parts.remove(0));
             parts.push(first);
@@ -11322,7 +11434,7 @@ fn batch_commit_parts(
         let mut before = 0u64;
         let mut next = parts.into_iter();
         loop {
-            let rc = batch_commit_impl(dev, batch, import_seeds, &mut fence);
+            let rc = batch_commit_impl(dev, batch, import_seeds, true, &mut fence);
             if rc != NM_V2_OK {
                 // The caller takes a command buffer that fails here for one the GPU never saw.
                 if before != 0 {
@@ -11359,6 +11471,7 @@ pub unsafe extern "C" fn nm_v2_batch_plan_cuts(
             return 0;
         }
         let (d, b) = unsafe { (&*dev, &*batch) };
+        d.commit_costs.on.store(true, Ordering::Relaxed);
         let Ok(mut c) = b.cut.lock() else { return 0 };
         let Ok(mut p) = b.plan.lock() else { return 0 };
         let Some(look) = p.look_at_active_pass().filter(|l| l.pixels >= 1_000_000) else {
@@ -11443,17 +11556,33 @@ pub extern "C" fn nm_v2_batch_cut_pass(dev: *mut NmV2Device, batch: *mut NmV2Com
 
 /// Since the last call: passes measured, passes that were to be cut, passes that were, cuts, cuts that were refused, ns the cuts took,
 /// submissions of cut command buffers, ns these took, passes asked for that the GPU did not draw directly. Then, of the passes asked for:
-/// too few pixels, none of this kind measured yet, short, long but not to be cut as they are.
+/// too few pixels, none of this kind measured yet, short, long but not to be cut as they are. Then, of those measured: without a draw. Of
+/// those not: not drawn directly, other draws than expected, times that make no sense; passes there was no room to measure. Last, commits in
+/// which a command had something its part did not keep alive: always 0.
 /// # Safety
-/// `out` has 13 entries.
+/// `out` has 19 entries.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nm_v2_cut_stats(dev: *mut NmV2Device, out: *mut u64) {
     if dev.is_null() || out.is_null() {
         return;
     }
     let s = &unsafe { &*dev }.cut_stats;
-    let all = [&s.measured, &s.long, &s.cut, &s.cuts, &s.refused, &s.cut_ns, &s.commits, &s.commit_ns, &s.unsampled, &s.small, &s.first, &s.short, &s.whole];
+    let all = [&s.measured, &s.long, &s.cut, &s.cuts, &s.refused, &s.cut_ns, &s.commits, &s.commit_ns, &s.unsampled, &s.small, &s.first, &s.short, &s.whole,
+        &s.empty, &s.tiled, &s.differs, &s.odd, &s.no_room, &s.unleased];
     for (i, v) in all.into_iter().enumerate() {
+        unsafe { out.add(i).write(v.swap(0, Ordering::Relaxed)) };
+    }
+}
+
+/// Since the last call, see `CommitCosts`: 16 numbers each for whole ones with a large pass, for parts, and for the others.
+/// # Safety
+/// `out` has 48 entries.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nm_v2_commit_costs(dev: *mut NmV2Device, out: *mut u64) {
+    if dev.is_null() || out.is_null() {
+        return;
+    }
+    for (i, v) in unsafe { &*dev }.commit_costs.sums.iter().flatten().enumerate() {
         unsafe { out.add(i).write(v.swap(0, Ordering::Relaxed)) };
     }
 }
@@ -11462,6 +11591,7 @@ fn batch_commit_impl(
     dev: *mut NmV2Device,
     batch: *mut NmV2CommandBatch,
     import_seeds: &[NmV2ImportSeed],
+    part: bool,
     out_fence_value: *mut u64,
 ) -> i32 {
     guard_ffi(|| {
@@ -11477,6 +11607,7 @@ fn batch_commit_impl(
         if b.owner_device_id != d.device_id {
             return NM_V2_ERR_INVALID_ARG;
         }
+        let mut clock = CommitClock::start(&d.commit_costs);
         let next_id = d.next_batch_id.fetch_add(1, Ordering::Relaxed);
         let mut replacement = CommandPlan::empty_for_retired(
             next_id,
@@ -11633,6 +11764,7 @@ fn batch_commit_impl(
                 d.checkin_plan(taken_plan);
                 return NM_V2_ERR_FAULT;
             };
+            clock.lap(CommitStep::Lock);
             d.drain_pending_heap_ops(&mut g);
             d.drain_pending_cpu_writes(&mut g);
             g.last_error.clear();
@@ -12353,6 +12485,11 @@ fn batch_commit_impl(
             recycled_vecs: None,
             deferred_cache_prep: Vec::new(),
         };
+        clock.lap(CommitStep::Pin);
+        #[cfg(all(any(target_os = "macos", target_os = "ios"), not(test), not(feature = "host-mock")))]
+        if !watches.is_empty() && samples_at.is_none() {
+            d.cut_stats.no_room.fetch_add(watches.len() as u64, Ordering::Relaxed);
+        }
         let prof_p1a_us = if prof_ts_va != 0 {
             prof_t_plan.map_or(0u64, |t| t.elapsed().as_micros() as u64)
         } else {
@@ -12376,6 +12513,9 @@ fn batch_commit_impl(
                     p
                 }
                 Err(metal_plan::PlanError::NeedsLiveRegistry) => {
+                    if part {
+                        d.cut_stats.unleased.fetch_add(1, Ordering::Relaxed);
+                    }
                     let fb_vecs = d.checkout_prepared_vecs();
                     let Ok(mut g) = d.inner.lock() else {
                         d.checkin_prepared_vecs(fb_vecs);
@@ -12455,6 +12595,11 @@ fn batch_commit_impl(
         if let Some(p) = plan_to_checkin.take() {
             d.checkin_plan(p);
         }
+        clock.lap(CommitStep::Plan);
+        #[cfg(any(test, feature = "host-mock"))]
+        if part && prepared.has_unleased() {
+            d.cut_stats.unleased.fetch_add(1, Ordering::Relaxed);
+        }
         let wire_buf = d.checkout_wire_buf();
         #[cfg(any(not(any(target_os = "macos", target_os = "ios")), test, feature = "host-mock"))]
         let _ = (
@@ -12528,6 +12673,7 @@ fn batch_commit_impl(
             last.0.extend_from_slice(&frozen.batch_bytes);
             last.1 = [frozen.address_space_generation, d.chip_id as u64];
         }
+        clock.lap(CommitStep::Write);
         let prof_ser_us = prof_t0.map_or(0u64, |t| t.elapsed().as_micros() as u64);
         let prof_t1 = if prof_ts_va != 0 { Some(std::time::Instant::now()) } else { None };
 
@@ -12742,6 +12888,7 @@ fn batch_commit_impl(
                 d.checkin_prepare_scratch(s);
             }
         }
+        clock.lap(CommitStep::Emit);
         let prof_emit_us = prof_t1.map_or(0u64, |t| t.elapsed().as_micros() as u64);
         let prof_t2 = if prof_ts_va != 0 { Some(std::time::Instant::now()) } else { None };
         // Lock ordering: acquire `submit_ioctl_lock` BEFORE `d.inner` so we can release `d.inner`
@@ -12768,6 +12915,7 @@ fn batch_commit_impl(
             Ok(guard) => guard,
             Err(_) => return NM_V2_ERR_FAULT,
         };
+        clock.lap(CommitStep::Queue);
         d.drain_pending_cpu_writes(&mut g);
         // The committing queue's priorities go to the kernel while this commit holds `submit_ioctl_lock`
         // (or `d.inner` for the whole submit when there is no unlocked submit path), so no other queue's
@@ -13122,9 +13270,11 @@ fn batch_commit_impl(
                     g.telemetry.cache_clean_bytes.saturating_add(len as u64);
             }
         }
+        clock.lap(CommitStep::Clean);
         let prof_clean_us = prof_t2.map_or(0u64, |t| t.elapsed().as_micros() as u64);
         let prof_t3 = if prof_ts_va != 0 { Some(std::time::Instant::now()) } else { None };
         let prof_lease_cnt = frozen.leases.len();
+        let lease_cnt = prof_lease_cnt;
         let prof_cmd_cnt = frozen.command_count;
         if dump_commit {
             eprintln!("[NM-V2-RUST] COMMIT-STEP2 make_gpu_visible done");
@@ -13526,9 +13676,11 @@ fn batch_commit_impl(
                     };
                     drop(borrowed_pm4);
                     drop(g);
+                    clock.lap(CommitStep::Copy);
                     let outcome = backend_xnu_adreno::execute_prepared_submit_tunnel_raw(
                         connect, selector, &prep,
                     );
+                    clock.lap(CommitStep::Kernel);
                     g = match d.inner.lock() {
                         Ok(guard) => guard,
                         Err(_) => return NM_V2_ERR_FAULT,
@@ -13672,7 +13824,7 @@ fn batch_commit_impl(
             }
             let us = f32::from_bits(TEST_US_PER_DRAW.load(Ordering::Relaxed));
             for w in watches.iter().filter(|_| us > 0.0) {
-                learn_pass(d, w, Some((1..=w.draws).map(|n| (n, n as f32 * us)).collect()));
+                learn_pass(d, w, Ok((1..=w.draws).map(|n| (n, n as f32 * us)).collect()));
             }
             d.checkin_wire_buf(core::mem::take(&mut frozen.batch_bytes));
         }
@@ -13682,6 +13834,7 @@ fn batch_commit_impl(
         lrz_commit_pin.disarm_locked(&mut g);
         vsc_commit_pin.disarm_locked(&mut g);
         let prof_submit_id = g.telemetry.submit_count;
+        clock.done(&d.commit_costs, if part { 1 } else if watches.is_empty() { 2 } else { 0 }, lease_cnt, prof_cmd_cnt);
         let prof_submit_us = prof_t3.map_or(0u64, |t| t.elapsed().as_micros() as u64);
         let _ = (prof_ser_us, prof_emit_us, prof_clean_us, prof_submit_us, prof_p1a_us, prof_p1b_us, prof_dedup_us, prof_clean_cnt, prof_clean_bytes, prof_lease_cnt, prof_cmd_cnt);
         let _ = (prof_ts_va, prof_ts_cpu, prof_ts_tok, prof_submit_id, prof_from_trigger, &prof_trigger_path, &fb_adapt_cfg);
@@ -14841,7 +14994,7 @@ mod tests {
             (rc, fence, n)
         };
         let stats = || {
-            let mut s = [0u64; 13];
+            let mut s = [0u64; 19];
             unsafe { nm_v2_cut_stats(dev, s.as_mut_ptr()) };
             s
         };
@@ -14852,6 +15005,12 @@ mod tests {
         assert_eq!((rc, second, n), (NM_V2_OK, first + 5, 4));
         let s = stats();
         assert_eq!((s[0], s[1], s[2], s[3], s[4], s[6]), (5, 1, 1, 4, 1, 5)); // the one refused is the cut after the end
+        assert_eq!(s[13..], [0; 6]);
+        // Two commits, one of them in five parts, and what each of these kept alive: the target, and the buffer in the last one.
+        let mut costs = [0u64; 48];
+        unsafe { nm_v2_commit_costs(dev, costs.as_mut_ptr()) };
+        assert_eq!((costs[0], costs[2], costs[16], costs[18], costs[32]), (1, 2, 5, 6, 0));
+        assert!(costs[4] > 0 && costs[16 + 4] >= costs[16 + 6..32].iter().sum());
         // What fails in the last part: the others were submitted and are waited for, and the caller hears of an error and no fence.
         let (rc, none, n) = pass(4096);
         assert!(rc != NM_V2_OK && none == 0 && n == 4, "{rc} {none} {n}");
@@ -14877,11 +15036,15 @@ mod tests {
         let curve = sample_curve(&watch(100), &got, &ticks).unwrap();
         assert_eq!((curve.len(), curve[0], curve[12].0), (13, (8, 80.0), 100));
         assert!((curve[12].1 - 1000.0).abs() < 0.01);
-        assert!(sample_curve(&watch(100), &NmPm4PassSamples { written: 0, ..got }, &ticks).is_none()); // in tiles
-        assert!(sample_curve(&watch(99), &got, &ticks).is_none()); // not that pass
-        assert!(sample_curve(&watch(100), &NmPm4PassSamples { first_slot: 2040, ..got }, &ticks).is_none());
+        assert_eq!(sample_curve(&watch(100), &NmPm4PassSamples { written: 0, drawn: 0, ..got }, &ticks), Err(Unseen::Tiled));
+        assert_eq!(sample_curve(&watch(99), &got, &ticks), Err(Unseen::Differs));
+        assert_eq!(sample_curve(&watch(100), &NmPm4PassSamples { first_slot: 2040, ..got }, &ticks), Err(Unseen::Odd));
+        // Without a draw: what the loads took, or nothing if it was not drawn directly.
+        let none = NmPm4PassSamples { drawn: 0, written: 2, ..got };
+        assert_eq!(sample_curve(&watch(0), &none, &ticks), Ok(vec![(0, 80.0)]));
+        assert_eq!(sample_curve(&watch(0), &NmPm4PassSamples { written: 0, ..none }, &ticks), Ok(vec![(0, 0.0)]));
         ticks[1024 + 13] = 10; // nonsense
-        assert!(sample_curve(&watch(100), &got, &ticks).is_none());
+        assert_eq!(sample_curve(&watch(100), &got, &ticks), Err(Unseen::Odd));
         // A pass whose last sample falls on its last draw.
         let mut ticks = vec![0u64; 2048];
         (ticks[1024], ticks[1025], ticks[1026], ticks[1027]) = (100, 292, 484, 676);

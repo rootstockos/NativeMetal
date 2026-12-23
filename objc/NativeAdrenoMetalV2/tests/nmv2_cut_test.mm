@@ -21,7 +21,7 @@ extern "C" id<MTLDevice> nm_v2_create_host_test_device(void);
 extern "C" id<MTLFunction> nm_v2_host_test_make_reflected_fn(id<MTLDevice> device, const char *name, NSUInteger fnType, const uint64_t slotMask[4], uint32_t maxSlot, BOOL fsUsesDescSet1);
 extern "C" void nm_v2_host_test_set_shader(id<MTLFunction> fn, const uint8_t sourceHash[32], uint32_t reflFlags, uint32_t fetches, uint64_t textures);
 extern "C" void nm_v2_host_test_set_vertex_reads(id<MTLFunction> fn, uint32_t slots, uint32_t uboSlot, uint32_t uboBytes, uint32_t writes);
-extern "C" void nm_v2_host_test_cut_stats(id<MTLDevice> device, uint64_t out[13]);
+extern "C" void nm_v2_host_test_cut_stats(id<MTLDevice> device, uint64_t out[19]);
 extern "C" uint64_t nm_v2_host_test_cut_reason(const char *name);
 extern "C" uint32_t nm_v2_host_test_texture_hw_sample_count(id<MTLTexture> tex);
 extern "C" void nm_v2_test_us_per_draw(float us);
@@ -30,7 +30,7 @@ extern "C" size_t nm_v2_test_batch(uint32_t at, uint8_t *to, size_t room, uint64
 extern "C" size_t nm_v2_test_batch_memory(uint32_t at, uint64_t va, uint8_t *to, size_t room);
 extern "C" const char *nm_pm4_a740_last_error_detail(void);
 
-enum Stat { kMeasured, kLong, kCut, kCuts, kRefused, kCutNs, kCommits, kCommitNs, kUnseen, kSmall, kFirst, kShort, kWhole };
+enum Stat { kMeasured, kLong, kCut, kCuts, kRefused, kCutNs, kCommits, kCommitNs, kUnseen, kSmall, kFirst, kShort, kWhole, kEmpty, kTiled, kDiffers, kOdd, kNoRoom, kUnleased };
 static const NSUInteger N = 1024;
 static int sFailed, sMode;  // 0 off, 1 cut, 2 measured only
 static void check(const std::string &what, bool ok) { printf("%s: %s\n", ok ? "PASS" : "FAIL", what.c_str()); sFailed += !ok; }
@@ -234,7 +234,12 @@ static id<MTLCommandBuffer> pass(const std::function<void(Enc)> &body, MTLRender
     [cb waitUntilCompleted];
     return cb;
 }
-static std::vector<uint64_t> stats(void) { std::vector<uint64_t> s(13); nm_v2_host_test_cut_stats(dev, s.data()); return s; }
+static std::vector<uint64_t> stats(void) {
+    std::vector<uint64_t> s(19);
+    nm_v2_host_test_cut_stats(dev, s.data());
+    if (s[kUnleased]) { printf("FAIL: a part did not keep alive what its commands use\n"); exit(1); }
+    return s;
+}
 // The driver goes by the longer one of the last two passes of a kind: this makes it take the next one for a short one.
 static void calm(MTLRenderPassDescriptor *(^rp)(void) = nil) {
     nm_v2_test_us_per_draw(0.01f);

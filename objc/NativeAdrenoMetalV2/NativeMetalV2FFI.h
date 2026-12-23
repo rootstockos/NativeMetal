@@ -243,8 +243,12 @@ uint64_t nm_v2_take_removed_draw_flips(void);
 uint32_t nm_v2_batch_plan_cuts(NmV2Device *dev, NmV2CommandBatch *batch, uint64_t formats, uint32_t part_us, uint32_t *at, uint32_t room);
 int32_t nm_v2_batch_cut_pass(NmV2Device *dev, NmV2CommandBatch *batch);
 // measured, long, cut, cuts, refused, ns of the cuts, submissions, ns of these, not measured; small, first of its kind, short, long but
-// not to be cut; since the last call.
-void nm_v2_cut_stats(NmV2Device *dev, uint64_t out[13]);
+// not to be cut; of those measured without a draw; of those not: not drawn directly, another number of draws, odd times; no room to measure;
+// commits in which a command had something its part did not keep alive. Since the last call.
+void nm_v2_cut_stats(NmV2Device *dev, uint64_t out[19]);
+// CPU cost of the commits since the last call: 16 numbers each for whole ones with a large pass, for parts of cut ones, for the others. Commits,
+// on the main thread, buffers and textures, commands; ns by the clock, ns running, and by step: lock, pin, plan, write, emit, queue, clean, copy, kernel, after.
+void nm_v2_commit_costs(NmV2Device *dev, uint64_t out[48]);
 int32_t nm_v2_batch_merge_from(NmV2CommandBatch *dst, NmV2CommandBatch *src);
 
 int32_t nm_v2_batch_blit_fill_buffer(NmV2CommandBatch *batch, uint64_t dst_id, uint32_t dst_gen,

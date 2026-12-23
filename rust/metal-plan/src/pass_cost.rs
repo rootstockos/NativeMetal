@@ -58,12 +58,24 @@ impl PassCosts {
             curve.clear();
         }
         let (drawn, spent) = curve.last().copied().unwrap_or((0, 0.0));
+        let took = samples.last().map_or(0.0, |s| s.1);
+        if watch.draws == 0 && drawn == watch.first_draw && (0.0..1.0e6).contains(&took) {
+            // Only loads and stores: known, and never cut.
+            if watch.first_draw == 0 {
+                curve.push((0, took));
+            }
+            return self.learned(watch, curve);
+        }
         let rises = samples.windows(2).all(|w| w[0].0 < w[1].0 && w[0].1 <= w[1].1);
         let fits = samples.last().is_some_and(|&(draws, us)| draws == watch.draws && us.is_finite() && us < 1.0e6);
         if drawn != watch.first_draw || !rises || !fits || samples[0].1 < 0.0 {
             return;
         }
         curve.extend(samples.iter().filter(|&&(draws, _)| draws > 0).map(|&(draws, us)| (drawn + draws, spent + us)));
+        self.learned(watch, curve);
+    }
+
+    fn learned(&mut self, watch: &PassWatch, curve: CostCurve) {
         if watch.goes_on {
             if self.open.len() >= MAX_PARTS {
                 self.open.remove(0);
@@ -219,7 +231,7 @@ mod tests {
         let mut c = PassCosts::default();
         c.add(&watch(0, 3, false), &[(1, 5.0), (2, 4.0), (3, 6.0)]);
         c.add(&watch(0, 3, false), &[(1, 5.0), (2, 6.0)]);
-        c.add(&watch(0, 0, false), &[]);
+        c.add(&watch(0, 0, false), &[(0, f32::NAN)]);
         c.add(&watch(0, 1, false), &[(1, f32::NAN)]);
         assert!(c.of(7).is_none());
     }
@@ -243,5 +255,23 @@ mod tests {
         }
         assert_eq!(c.known.len(), MAX_KINDS);
         assert!(c.of(199).is_some() && c.of(0).is_none());
+    }
+
+    #[test]
+    fn a_pass_without_draws_is_known_and_never_cut() {
+        let mut costs = PassCosts::default();
+        costs.add(&watch(0, 0, false), &[(0, 2000.0)]);
+        assert_eq!(costs.cuts(7, 0.0, 4500.0), Some(PassCuts { rest: 2000.0, ..PassCuts::default() }));
+        costs.add(&watch(0, 0, false), &[(0, 9000.0)]);
+        assert!(costs.cuts(7, 0.0, 4500.0).unwrap().draws.is_empty());
+        // What is recorded after it is part of the same submission.
+        assert_eq!(costs.cuts(7, 1000.0, 20000.0).unwrap().rest, 10000.0);
+        costs.add(&watch(0, 0, false), &[]);
+        assert_eq!(costs.of(7).unwrap(), &vec![(0, 9000.0)]);
+        // The last part of a cut pass that drew less than expected.
+        let mut costs = PassCosts::default();
+        costs.add(&watch(0, 10, true), &even(10, 100.0));
+        costs.add(&watch(10, 0, false), &[(0, 5.0)]);
+        assert_eq!(costs.of(7).unwrap().last(), Some(&(10, 100.0)));
     }
 }
