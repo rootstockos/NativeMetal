@@ -367,6 +367,16 @@ bool gen8_fb_skip_barriers() {
     return !every && gen8_fb_order();
 }
 
+// Adreno 810: a pass that drops one of its color targets at the end runs direct too when it has several draws and many tiles. Without
+// binning every tile repeats every draw: a full-screen map pass took a second that way. NATIVE_METAL_A810_REPLAY=1 keeps it in tiles.
+bool a810_replay_kept() {
+    static const bool kept = []() {
+        const char *e = getenv("NATIVE_METAL_A810_REPLAY");
+        return e && e[0] != '\0' && e[0] != '0';
+    }();
+    return kept;
+}
+
 // gen8: draws of this many vertices and more that do not read the framebuffer run without that ordering, 0: none. Set by
 // nm_pm4_a740_set_loose_shapes. A shape of many triangles that overlap each other waits for each of them otherwise.
 std::atomic<uint32_t> g_loose_shapes{0u};
@@ -6444,8 +6454,15 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                               (sGmemMaxTilesNoVsc > 0u) &&
                               (gmem_active_tiles > sGmemMaxTilesNoVsc) &&
                               (pass_draw_count >= 16u)));
+                        const bool a810_replay_demote =
+                            limits.chip_id == NM_ADRENO810_CHIP_ID && !a810_replay_kept() &&
+                            !preferGmem1x &&
+                            (rp.sample_count ? rp.sample_count : 1u) == 1u &&
+                            !is_fb_fetch_pass &&
+                            (gmem_active_tiles > 4u) && (pass_draw_count >= 4u) &&
+                            post_has_transient_color && !post_has_memoryless_ds;
                         const bool high_tile_pre_vsc_demote =
-                            base_high_tile_demote || a740_high_tile_color_demote || a740_linear_mrt_ls_demote;
+                            base_high_tile_demote || a740_high_tile_color_demote || a740_linear_mrt_ls_demote || a810_replay_demote;
                         bool use_hw_vsc = vsc_eligible_base && !high_tile_pre_vsc_demote &&
                                           !fb_fetch_pre_vsc_demote && !has_general_midpass_barrier &&
                                           !fb_fetch_gmem_unsupported;
@@ -6761,7 +6778,7 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                             fallback_sysmem = true;
                             g_fb_guard_sysmem_demoted.fetch_add(1u, std::memory_order_relaxed);
                         } else if (high_tile_pre_vsc_demote && can_fallback_to_sysmem(rp)) {
-                            if (a740_high_tile_color_demote && !base_high_tile_demote) {
+                            if ((a740_high_tile_color_demote || a810_replay_demote) && !base_high_tile_demote) {
                                 batch_a740_high_tile_demoted += 1ULL;
                             }
                             fallback_sysmem = true;
