@@ -12464,10 +12464,6 @@ static constexpr uint32_t kNMV2MaxSamplerSlots = 16;
     uint32_t _idivUboCount;
     uint32_t _idivUboSlots[8];
     uint32_t _idivUboOffsets[8];
-    uint32_t _uboSpecCount;
-    uint32_t _uboSpecSlots[8];
-    uint32_t _uboSpecOffsets[8];
-    uint32_t _uboSpecValues[8];
     // Compute system-value regids (initialized to 0xFC in -init, #199.2).
     uint32_t _csLocalIdRegid;
     uint32_t _csWgidConstid;
@@ -22020,12 +22016,6 @@ static BOOL nm_v2_compile_air_function_ex(NMV2DeviceState *st, NMV2Function *fn,
                 outN += 1u;
             }
             fn->_idivUboCount = outN;
-        }
-        fn->_uboSpecCount = clampedUboSpec;
-        for (uint32_t ui = 0; ui < clampedUboSpec; ++ui) {
-            fn->_uboSpecSlots[ui] = uboSpecSlots[ui];
-            fn->_uboSpecOffsets[ui] = uboSpecOffsets[ui];
-            fn->_uboSpecValues[ui] = uboSpecValues[ui];
         }
         fn->_constsUboIdx = r.consts_ubo_idx;
         fn->_constantDataOffset = r.constant_data_offset;
