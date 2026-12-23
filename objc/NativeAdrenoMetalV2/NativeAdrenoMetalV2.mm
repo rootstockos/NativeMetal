@@ -4338,6 +4338,91 @@ static void nm_v2_drop_note(const uint64_t *add) {
         len += snprintf(row + len, sizeof row - (size_t)len, " %s %llu", kNMV2DropNames[i], (unsigned long long)(i == kNMV2DropKpx || i == kNMV2DropPictureKpx ? out[i] / 1000ULL : out[i]));
     os_log(OS_LOG_DEFAULT, "nmv2 %{public}s", row);
 }
+// NATIVE_METAL_DROP_REPEATS, in every process and on unless it is 0: a draw that writes only the stencil is left out if the draw right before it was the same one and doing
+// it twice gives what doing it once gives; so is a draw that changes nothing at all. VectorKit fills the stencil with every map tile up to four times.
+// 2: everything is drawn, only the counters say what would go. Without it NATIVE_METAL_DROP_REPEATS_DEFAULT decides, and without both it is on.
+// The same buffers at the same places hold the same bytes when the GPU gets to the two draws, whatever the CPU writes before the commit: such a repeat is
+// never recorded. If only the bytes are the same, at another place, it is recorded, and the commit compares them, as in _dropHidden.
+enum NMV2RepeatCount : uint32_t {
+    kNMV2RepeatNone,     // draws that change nothing
+    kNMV2RepeatSame,     // repeats with the same buffers
+    kNMV2RepeatBytes,    // repeats with the same bytes at another place
+    kNMV2RepeatFirst,    // could be repeated, but the draw before was another one
+    kNMV2RepeatDiffer,   // the bytes were not the same
+    kNMV2RepeatWritten,  // the bytes may still be written, or cannot be read here
+    kNMV2RepeatUnknown,  // another place, and nobody knows how many bytes count
+    kNMV2RepeatClosed,   // the batch was closed before the commit
+    kNMV2RepeatCounts
+};
+static const char *const kNMV2RepeatNames[kNMV2RepeatCounts] = {"none", "same", "bytes", "first", "differ", "written", "unknown", "closed"};
+static uint32_t nm_v2_repeat_mode(void) {
+    static const uint32_t sMode = []() -> uint32_t {
+        for (const char *name : {"NATIVE_METAL_DROP_REPEATS", "NATIVE_METAL_DROP_REPEATS_DEFAULT"}) {
+            const char *e = getenv(name);
+            if (e && e[0] >= '0' && e[0] <= '2' && !e[1]) return (uint32_t)(e[0] - '0');
+        }
+        return 1u;
+    }();
+    return sMode;
+}
+static os_unfair_lock gNMV2RepeatLock = OS_UNFAIR_LOCK_INIT;
+static uint64_t gNMV2Repeat[kNMV2RepeatCounts];
+static void nm_v2_repeat_note(const uint32_t *add) {
+    static uint64_t sSentAt;
+    uint64_t out[kNMV2RepeatCounts];
+    const uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    os_unfair_lock_lock(&gNMV2RepeatLock);
+    for (uint32_t i = 0; i < kNMV2RepeatCounts; ++i) gNMV2Repeat[i] += add[i];
+#if NM_V2_HOST_TEST
+    const bool due = false;  // the test reads them
+#else
+    const bool due = now - sSentAt >= 1000000000ULL;
+#endif
+    if (due) { sSentAt = now; memcpy(out, gNMV2Repeat, sizeof out); memset(gNMV2Repeat, 0, sizeof gNMV2Repeat); }
+    os_unfair_lock_unlock(&gNMV2RepeatLock);
+    if (!due) return;
+    char row[256];
+    int len = snprintf(row, sizeof row, "repeats %llu", (unsigned long long)(now / 1000000ULL));
+    for (uint32_t i = 0; i < kNMV2RepeatCounts && len < (int)sizeof row; ++i) len += snprintf(row + len, sizeof row - (size_t)len, " %s %llu", kNMV2RepeatNames[i], (unsigned long long)out[i]);
+    os_log(OS_LOG_DEFAULT, "nmv2 %{public}s", row);
+}
+// What the stencil test and its operation make of one value. `word` as from nm_v2_pack_stencil_word.
+struct NMV2StencilSide { uint32_t word; uint8_t read, write, ref; };
+static inline uint8_t nm_v2_stencil_after(const NMV2StencilSide &s, uint8_t old, bool deep) {
+    const uint32_t mine = s.ref & s.read, its = old & s.read;
+    const uint32_t bit = mine < its ? 1u : mine == its ? 2u : 4u;  // NM_COMPARE_*: less 1, equal 2, greater 4, and their sums
+    const uint32_t op = s.word >> (!((s.word & 7u) & bit) ? 4u : deep ? 8u : 12u) & 7u;
+    uint32_t to = old;
+    switch (op) {  // as nm_v2_map_stencil_op numbers them; 0 keeps
+        case 1u: to = 0u; break;
+        case 2u: to = s.ref; break;
+        case 3u: to = old == 255u ? 255u : old + 1u; break;
+        case 4u: to = old ? old - 1u : 0u; break;
+        case 5u: to = ~(uint32_t)old; break;
+        case 6u: to = old + 1u; break;
+        case 7u: to = old - 1u; break;
+        default: break;
+    }
+    return (uint8_t)((old & ~s.write) | (to & s.write));
+}
+// A pixel can be under several triangles of a draw, of both sides, in front of the depth and behind it. If each of these steps done twice is the same as
+// done once, and two of them can change places, then the whole draw done twice is the same as done once. Tried with all 256 values.
+// 0: nothing changes, 1: twice is once, 2: neither.
+static uint32_t nm_v2_stencil_twice(const NMV2StencilSide side[2], bool depthTest) {
+    uint8_t to[4][256];
+    uint32_t n = 0u;
+    bool nothing = true;
+    const uint32_t sides = side[0].word == side[1].word && side[0].read == side[1].read && side[0].write == side[1].write && side[0].ref == side[1].ref ? 1u : 2u;
+    for (uint32_t i = 0; i < sides; ++i) {
+        if (!(side[i].word >> 16 & 1u)) return 2u;  // one side without a state: left to the hardware
+        for (uint32_t deep = depthTest ? 0u : 1u; deep < 2u; ++deep, ++n)
+            for (uint32_t v = 0; v < 256u; ++v) { to[n][v] = nm_v2_stencil_after(side[i], (uint8_t)v, deep != 0u); nothing &= to[n][v] == v; }
+    }
+    if (nothing) return 0u;
+    for (uint32_t a = 0; a < n; ++a) for (uint32_t b = a; b < n; ++b) for (uint32_t v = 0; v < 256u; ++v)
+        if (a == b ? to[a][to[a][v]] != to[a][v] : to[a][to[b][v]] != to[b][to[a][v]]) return 2u;
+    return 1u;
+}
 enum NMV2DropKind : uint8_t { kNMV2DropUnknown, kNMV2DropOther, kNMV2DropFill, kNMV2DropPicture, kNMV2DropBlended, kNMV2DropStop };  // Blended: a picture, never covers
 struct NMV2Box {
     int32_t x0, y0, x1, y1;
@@ -11546,6 +11631,12 @@ static void nm_v2_register_spi_protocols(void);
 }
 @end
 // A fill, a draw that may cover one, or (batch == nullptr) one that keeps everything before it. For _dropHidden.
+static constexpr uint32_t kNMV2RepeatPlaces = 4u;
+struct NMV2RepeatDraw {  // recorded, and to be taken out if the bytes at both places are the same; the command buffer keeps the memory
+    NmV2CommandBatch *batch;
+    uint32_t number, places;
+    struct Place { __unsafe_unretained NMV2Buffer *buffer[2]; __unsafe_unretained NMV2TransientBO *small[2]; uint64_t offset[2], bytes; } place[kNMV2RepeatPlaces];
+};
 struct NMV2DropDraw {
     NmV2CommandBatch *batch;
     __unsafe_unretained NMV2Buffer *buffers[4];  // vertices, matrix, configuration, indices; or the memory below. The command buffer keeps both.
@@ -13654,6 +13745,8 @@ static std::unordered_map<std::string, NMV2ProfAgg> &nm_v2_prof_map(void) {
     uint32_t _drawsAtCommit;
     uint32_t _dispatchesAtCommit;
     std::vector<NMV2DropDraw> _dropDraws;
+    std::vector<NMV2RepeatDraw> _repeatDraws;
+    uint32_t _repeatCounts[kNMV2RepeatCounts];
     const void *_base0Batch;  // the batch of the last pass, nm_v2_base0_on only
     BOOL _inRenderPass; // #510: YES while inside an active NMV2RenderCommandEncoder
     std::atomic<uint32_t> _activeEncoderTotalAtomic;
@@ -13896,6 +13989,25 @@ struct NMV2DrawTail {
     uint32_t draw_prim_restart_index;
 };
 
+struct NMV2RepeatLast {
+    struct State {  // without gaps, compared as bytes
+        const void *pipeline;
+        uint32_t words[2], masks, refs, depth, cull, front, fill, clamp, views, clips, bufMask;
+        float bias[3];
+        uint32_t flags;
+        NMV2DrawTail tail;
+    } state, next;
+    MTLViewport views[kNMV2MaxViewports];
+    MTLScissorRect clips[kNMV2MaxViewports];
+    __unsafe_unretained NMV2Buffer *buffers[kNMV2MaxComputeBufferSlots];
+    __unsafe_unretained NMV2TransientBO *small[kNMV2MaxComputeBufferSlots];
+    uint64_t offsets[kNMV2MaxComputeBufferSlots], sizes[kNMV2MaxComputeBufferSlots];
+    uint32_t strides[kNMV2MaxComputeBufferSlots];
+    uint32_t draws;  // the command buffer's count of draws after it
+    bool valid, proved;
+    struct { NMV2StencilSide side[2]; uint32_t depthTest, twice; } proof;  // the last one, the state seldom changes
+    NMV2RepeatDraw later;
+};
 struct NMV2SingleSampleResolveCopy {
     __unsafe_unretained NMV2Texture *src; // retained in _cmdBuf->_retainedObjects
     __unsafe_unretained NMV2Texture *dst; // retained in _cmdBuf->_retainedObjects
@@ -13993,6 +14105,8 @@ struct NMV2SingleSampleResolveCopy {
     __unsafe_unretained NMV2Buffer *_visibilityResultBuffer; // retained in _cmdBuf->_retainedObjects
     MTLVisibilityResultMode _visibilityMode;
     NSUInteger _visibilityOffset;
+    std::unique_ptr<NMV2RepeatLast> _repeatLast;  // the last draw that a repeat may follow, nm_v2_repeat_mode only
+    BOOL _repeats;          // NATIVE_METAL_DROP_REPEATS
     BOOL _drop;             // NATIVE_METAL_DROP_HIDDEN and a pass it can follow
     uint32_t _dropPending;  // draws noted since the last draw that keeps them and that may be taken out
     uint32_t _base0Pass;    // its place in the batch, nm_v2_base0_on only
@@ -29744,10 +29858,42 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
     return YES;
 }
 // Copies what changed to the IOSurface. Runs before anything that tells another reader the picture is ready.
-// NATIVE_METAL_DROP_HIDDEN, see nm_v2_drop_mode. The rectangles of one draw from what its buffers hold now.
-- (BOOL)_dropPlace:(NMV2DrawPlace &)to of:(const NMV2DropDraw &)d counts:(uint64_t *)counts {
+// What the CPU sees of a buffer at the commit, if it is what the GPU will see: nobody writes to it before. Else nullptr.
+- (const uint8_t *)_dropMemory:(__unsafe_unretained NMV2Buffer *)b counts:(uint64_t *)counts {
     NMV2DeviceState *st = nm_v2_cb_device_state(self);
     const uint32_t way = nm_v2_drop_exact();
+    const bool ever = b->_gpuEverWritten.load(std::memory_order_acquire);
+    // Buffers in a heap, in somebody else's memory or with new memory after a purge are not watched, so they count as written.
+    const bool own = st && st->_dev && b->_res.token_id != 0ULL && !b->_iosurface && b->_physRange.byteExtent == 0ULL;
+    const bool copies = _queue && _queue->_pendingCpuBlitCount.load(std::memory_order_acquire) != 0u;
+    bool written = !own || copies || (way < 2u && ever);
+    if (way) {
+        const bool watched = own && b->_gpuWrites && b->_watchedToken == b->_res.token_id;
+        uint64_t until = watched ? __atomic_load_n(b->_gpuWrites, __ATOMIC_ACQUIRE) : 0ULL;
+        if (!until && ever) until = UINT64_MAX;
+        if (!watched) counts[kNMV2DropForeign] += 1u;
+        else if (copies) counts[kNMV2DropCopies] += 1u;
+        else if (until == UINT64_MAX) counts[kNMV2DropShared] += 1u;
+        else if (until && !nm_v2_watch_is_over(st->_dev, until)) counts[kNMV2DropOpen] += 1u;
+        else { counts[kNMV2DropFinished] += until != 0ULL; until = way == 1u ? until : 0ULL; }
+        written |= !watched || until;
+    }
+    if (written) {
+        counts[kNMV2DropWritten] += 1u;
+        return nullptr;
+    }
+    uint64_t tokens[9];
+    const uint32_t n = nm_v2_buffer_collect_disjoint_tokens(b, tokens);
+    const bool filters = n ? nm_v2_tokens_never_gpu_written_exact(st->_dev, tokens, n) : nm_v2_token_never_gpu_written(st->_dev, b->_res.token_id);
+    if (!way && !filters) {
+        counts[kNMV2DropWritten] += 1u;
+        return nullptr;
+    }
+    counts[kNMV2DropAged] += !filters;
+    return b->_backingPurged ? nullptr : (const uint8_t *)b->_res.cpu_ptr;
+}
+// NATIVE_METAL_DROP_HIDDEN, see nm_v2_drop_mode. The rectangles of one draw from what its buffers hold now.
+- (BOOL)_dropPlace:(NMV2DrawPlace &)to of:(const NMV2DropDraw &)d counts:(uint64_t *)counts {
     const uint8_t *memory[4] = {};
     to.n = 0u;
     counts[kNMV2DropAsked] += 1u;
@@ -29757,36 +29903,9 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
             if (i < 3u && d.small[i] && d.small[i]->_res.cpu_ptr) memory[i] = (const uint8_t *)d.small[i]->_res.cpu_ptr + d.offsets[i];
             continue;
         }
-        const bool ever = b->_gpuEverWritten.load(std::memory_order_acquire);
-        // Buffers in a heap, in somebody else's memory or with new memory after a purge are not watched, so they count as written.
-        const bool own = st && st->_dev && b->_res.token_id != 0ULL && !b->_iosurface && b->_physRange.byteExtent == 0ULL;
-        const bool copies = _queue && _queue->_pendingCpuBlitCount.load(std::memory_order_acquire) != 0u;
-        bool written = !own || copies || (way < 2u && ever);
-        if (way) {
-            const bool watched = own && b->_gpuWrites && b->_watchedToken == b->_res.token_id;
-            uint64_t until = watched ? __atomic_load_n(b->_gpuWrites, __ATOMIC_ACQUIRE) : 0ULL;
-            if (!until && ever) until = UINT64_MAX;
-            if (!watched) counts[kNMV2DropForeign] += 1u;
-            else if (copies) counts[kNMV2DropCopies] += 1u;
-            else if (until == UINT64_MAX) counts[kNMV2DropShared] += 1u;
-            else if (until && !nm_v2_watch_is_over(st->_dev, until)) counts[kNMV2DropOpen] += 1u;
-            else { counts[kNMV2DropFinished] += until != 0ULL; until = way == 1u ? until : 0ULL; }
-            written |= !watched || until;
-        }
-        if (written) {
-            counts[kNMV2DropWritten] += 1u;
-            return NO;
-        }
-        uint64_t tokens[9];
-        const uint32_t n = nm_v2_buffer_collect_disjoint_tokens(b, tokens);
-        const bool filters = n ? nm_v2_tokens_never_gpu_written_exact(st->_dev, tokens, n) : nm_v2_token_never_gpu_written(st->_dev, b->_res.token_id);
-        if (!way && !filters) {
-            counts[kNMV2DropWritten] += 1u;
-            return NO;
-        }
-        counts[kNMV2DropAged] += !filters;
-        if (b->_backingPurged || !b->_res.cpu_ptr) return NO;
-        memory[i] = (const uint8_t *)b->_res.cpu_ptr + d.offsets[i];
+        const uint8_t *all = [self _dropMemory:b counts:counts];
+        if (!all) return NO;
+        memory[i] = all + d.offsets[i];
     }
     const uint32_t kMost = 6u * kNMV2DropQuads;
     if (!memory[0] || !memory[1] || d.sizes[1] < 64u || d.count > kMost) return NO;
@@ -29850,9 +29969,39 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
     [_queue->_queueCond unlock];
     return early;
 }
+// The draws that turn out to repeat the one before them, now that nobody may change the bytes any more.
+- (void)_findRepeats:(std::vector<uint32_t> &)gone {
+    const bool early = !_repeatDraws.empty() && [self _dropTooEarly];
+    uint64_t unused[kNMV2DropCounts] = {};
+    for (const NMV2RepeatDraw &d : _repeatDraws) {
+        uint32_t what = d.batch != _batch ? kNMV2RepeatClosed : early ? kNMV2RepeatWritten : kNMV2RepeatBytes;
+        for (uint32_t i = 0; i < d.places && what == kNMV2RepeatBytes; ++i) {
+            const auto &at = d.place[i];
+            const uint8_t *m[2];
+            for (uint32_t k = 0; k < 2u; ++k) {
+                m[k] = at.buffer[k] ? [self _dropMemory:at.buffer[k] counts:unused] : (const uint8_t *)at.small[k]->_res.cpu_ptr;
+                if (m[k]) m[k] += at.offset[k];
+            }
+            if (!m[0] || !m[1]) what = kNMV2RepeatWritten;
+            else if (memcmp(m[0], m[1], (size_t)at.bytes)) what = kNMV2RepeatDiffer;
+        }
+        _repeatCounts[what] += 1u;
+        if (what == kNMV2RepeatBytes && nm_v2_repeat_mode() == 1u) gone.push_back(d.number);
+    }
+    _repeatDraws.clear();
+    uint32_t any = 0u;
+    for (uint32_t n : _repeatCounts) any |= n;
+    if (any) nm_v2_repeat_note(_repeatCounts);
+    memset(_repeatCounts, 0, sizeof _repeatCounts);
+}
 // Runs once, first of all at the commit.
 - (void)_dropHidden {
-    if (__builtin_expect(_dropDraws.empty(), 1)) return;
+    std::vector<uint32_t> repeats;
+    if (nm_v2_repeat_mode()) [self _findRepeats:repeats];
+    if (__builtin_expect(_dropDraws.empty(), 1)) {
+        if (!repeats.empty()) (void)nm_v2_batch_remove_draws(_batch, repeats.data(), (uint32_t)repeats.size());
+        return;
+    }
     const uint64_t began = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
     uint64_t counts[kNMV2DropCounts] = {};
     struct Fill { uint32_t number, n; bool picture; uint64_t pixels; NMV2Box outer[kNMV2DropQuads]; } fills[32];  // the oldest give way
@@ -29894,7 +30043,8 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
         for (uint32_t k = 0; k < at.n; ++k) { f.outer[k] = at.outer[k]; f.pixels += at.outer[k].pixels(); }
     }
     _dropDraws.clear();
-    if (gone && nm_v2_batch_remove_draws(_batch, numbers, gone) != NM_V2_OK) gone = 0u, counts[kNMV2DropKpx] = counts[kNMV2DropPictures] = counts[kNMV2DropPictureKpx] = 0ULL;
+    repeats.insert(repeats.end(), numbers, numbers + gone);  // in one call, it forgets the numbers
+    if (!repeats.empty() && nm_v2_batch_remove_draws(_batch, repeats.data(), (uint32_t)repeats.size()) != NM_V2_OK) gone = 0u, counts[kNMV2DropKpx] = counts[kNMV2DropPictures] = counts[kNMV2DropPictureKpx] = 0ULL;
     counts[kNMV2DropRemoved] = gone;
     if ((nm_v2_drop_mode() & 1u) && !nm_v2_drop_exact()) return;  // as before: silent
     counts[kNMV2DropFlips] = nm_v2_take_removed_draw_flips() + nm_pm4_a740_take_removed_draw_flips();
@@ -32344,6 +32494,8 @@ static void nm_v2_copy_promoted_linear_to_ubwc(NMV2CommandBuffer *cb,
     enc->_hasCustomPrimitiveRestartIndex = NO;
     enc->_primitiveRestartIndex = 0u;
     enc->_hasDrawnInPass = NO;
+    enc->_repeats = nm_v2_repeat_mode() && !enc->_passOpenGLModeEnabled;
+    if (enc->_repeatLast) enc->_repeatLast->valid = false;
     enc->_drop = nm_v2_drop_mode() && colorTextures[0] && rp.color_count == 1u && renderArrayLen <= 1u && !depth0Tex && !stencil0Tex &&
                  colorTextures[0]->_desc.sampleCount <= 1u && !enc->_passOpenGLModeEnabled;
     enc->_fbDirtyRectCount = 0u;
@@ -40090,6 +40242,141 @@ static NMV2DropKind nm_v2_drop_kind(__unsafe_unretained NMV2RenderPipelineState 
     if (d.fill || nm_v2_drop_pictures()) _dropPending += 1u;
 }
 
+// NATIVE_METAL_DROP_REPEATS, see nm_v2_repeat_mode. Whether this draw writes nothing but the stencil, and in a way that is the same done twice.
+// kDrawAlways: no. kDrawNothing: it changes nothing at all.
+enum NMV2DrawAgain : uint32_t { kNMV2DrawAlways, kNMV2DrawSkip, kNMV2DrawStencil, kNMV2DrawNothing };
+- (NMV2DrawAgain)_repeatKind {
+    __unsafe_unretained NMV2RenderPipelineState *p = _pipeline;
+    __unsafe_unretained NMV2DepthStencilState *ds = _depthStencil;
+    if (_ended || !_slots || _ownsSlots || !_cmdBuf || !_cmdBuf->_batch || !p || !p->_vsRes.token_id || !p->_fsRes.token_id) return kNMV2DrawAlways;
+    // The pixel shader: no color, depth, stencil, sample mask or memory of its own, and it drops no pixel. Nobody counts the pixels.
+    if (p->_fsColorWriteMask || p->_fsFbFetchMask || !p->_plainCoverage || _visibilityMode != MTLVisibilityResultModeDisabled || p->_usesTier2Heaps) return kNMV2DrawAlways;
+    const uint32_t fs = p->_fragmentFunction ? p->_fragmentFunction->_reflFlags : (uint32_t)NM_AIR_REFL_FS_NO_SIDE_EFFECTS;
+    if (!(fs & NM_AIR_REFL_FS_NO_SIDE_EFFECTS) || (fs & (NM_AIR_REFL_USES_DISCARD | NM_AIR_REFL_HAS_KILL | NM_AIR_REFL_WRITES_DEPTH | NM_AIR_REFL_WRITES_SMASK)) ||
+        p->_fsRwBufSlotMask || p->_fsRwTexSlotMaskLo || p->_fsRwTexSlotMaskHi || (p->_hasLinkageExt && p->_linkageExt.fs_stencilref_regid != 0xFCu)) return kNMV2DrawAlways;
+    // The vertex shader: it writes no memory, and all it reads is known.
+    if (!p->_vsHasBindingReflection || p->_vsUsesArgbufSlots || p->_vsUsesBufferVaTable || p->_vsArgbufTpPtrCount || p->_vsRwBufSlotMask || p->_vsRwTexSlotMaskLo ||
+        p->_vsRwTexSlotMaskHi || p->_vsUsedTexSlotMaskLo || p->_vsUsedTexSlotMaskHi || _vsVftMask || p->_vertexLinkedFunctions.count) return kNMV2DrawAlways;
+    if (_depthAttachment && ds && ds->_depthWriteEnable) return kNMV2DrawAlways;
+    if (!_stencilAttachment || !ds || !ds->_stencilEnable) return kNMV2DrawNothing;
+    if (!_repeatLast) _repeatLast = std::make_unique<NMV2RepeatLast>();
+    NMV2RepeatLast &l = *_repeatLast;
+    decltype(l.proof) now{};
+    now.side[0] = {ds->_stencilFrontWord, ds->_stencilFrontReadMask, ds->_stencilFrontWriteMask, _stencilFrontRef};
+    now.side[1] = {ds->_stencilBackWord, ds->_stencilBackReadMask, ds->_stencilBackWriteMask, _stencilBackRef};
+    now.depthTest = ds->_depthTestEnable != 0u;
+    if (!l.proved || memcmp(now.side, l.proof.side, sizeof now.side) || now.depthTest != l.proof.depthTest) {
+        now.twice = nm_v2_stencil_twice(now.side, now.depthTest != 0u);
+        l.proof = now;
+        l.proved = true;
+    }
+    return l.proof.twice == 0u ? kNMV2DrawNothing : l.proof.twice == 1u ? kNMV2DrawStencil : kNMV2DrawAlways;
+}
+// How many bytes of this buffer the vertex shader can read. 0: not known.
+- (uint64_t)_repeatBytes:(uint32_t)slot {
+    __unsafe_unretained NMV2RenderPipelineState *p = _pipeline;
+    const uint32_t bit = 1u << slot;
+    uint64_t n = 0ULL;
+    if (p->_vertexBindingSlotMask & bit) return 0ULL;
+    for (uint32_t i = 0; i < p->_vsDirectUboCount; ++i) {
+        const NMV2DirectUboSlot &u = p->_vsDirectUbos[i];
+        if (u.dynBufIndex != slot && u.bufIndex != slot) continue;
+        if (u.isArgbufPtr || u.dynBufIndex == slot || !u.maxBytes) return 0ULL;
+        n = std::max<uint64_t>(n, u.maxBytes);
+    }
+    if (p->_vsUsedBufSlotMask & bit) {
+        if (!(p->_vsUboSlotMask & bit) || !p->_vsUboSlotSizes[slot]) return 0ULL;
+        n = std::max<uint64_t>(n, p->_vsUboSlotSizes[slot]);
+    }
+    return n <= 4096ULL ? n : 0ULL;
+}
+// Before a draw is recorded. kNMV2DrawSkip: leave it out. Otherwise the answer goes to _repeatDrawn: once the batch has taken it.
+- (NMV2DrawAgain)_repeatBefore:(const NMV2DrawTail &)tail {
+    const NMV2DrawAgain kind = [self _repeatKind];
+    if (kind == kNMV2DrawAlways) return kind;
+    uint32_t *const counts = _cmdBuf->_repeatCounts;
+    const bool drop = nm_v2_repeat_mode() == 1u;
+    if (kind == kNMV2DrawNothing) {
+        counts[kNMV2RepeatNone] += 1u;
+        return drop ? kNMV2DrawSkip : kind;
+    }
+    NMV2RepeatLast &l = *_repeatLast;
+    __unsafe_unretained NMV2DepthStencilState *ds = _depthStencil;
+    NMV2RepeatLast::State &n = l.next;
+    memset(&n, 0, sizeof n);
+    n.pipeline = (__bridge const void *)_pipeline;  // the command buffer keeps it, so nothing else can have its address
+    n.words[0] = ds->_stencilFrontWord; n.words[1] = ds->_stencilBackWord;
+    n.masks = ds->_stencilFrontReadMask | (uint32_t)ds->_stencilBackReadMask << 8 | (uint32_t)ds->_stencilFrontWriteMask << 16 | (uint32_t)ds->_stencilBackWriteMask << 24;
+    n.refs = _stencilFrontRef | (uint32_t)_stencilBackRef << 8;
+    n.depth = (ds->_depthTestEnable != 0u) | (uint32_t)(ds->_depthWriteEnable != 0u) << 1 | ds->_depthCompareFunc << 2;
+    n.cull = _cullMode; n.front = _frontFacingCw; n.fill = _fillMode; n.clamp = _depthClipClamp;
+    n.views = _viewportCount; n.clips = _scissorCount; n.bufMask = _vsBufMask;
+    n.bias[0] = _depthBias; n.bias[1] = _depthSlopeScale; n.bias[2] = _depthBiasClamp;
+    n.flags = _viewportTransformEnabled ? 1u : 0u;
+    n.tail = tail;
+    l.later.places = 0u;
+    bool same = l.valid && l.draws == _cmdBuf->_diagDrawCount && !memcmp(&n, &l.state, sizeof n) && n.views <= kNMV2MaxViewports && n.clips <= kNMV2MaxViewports &&
+                !memcmp(l.views, _slots->viewports, n.views * sizeof l.views[0]) && !memcmp(l.clips, _slots->scissors, n.clips * sizeof l.clips[0]);
+    bool known = true;
+    for (uint32_t m = same ? _vsBufMask : 0u; m && same && known; m &= m - 1u) {
+        const uint32_t i = (uint32_t)__builtin_ctz(m);
+        __unsafe_unretained NMV2Buffer *b = _slots->vertexBuffers[i];
+        __unsafe_unretained NMV2TransientBO *t = b ? nil : _slots->vertexTransientBuffers[i];
+        const uint64_t offset = _slots->vertexOffsets[i], size = _slots->vertexSizes[i];
+        if (_slots->vertexAttributeStrides[i] != l.strides[i] || (!b && !t)) { same = false; break; }
+        if (b == l.buffers[i] && t == l.small[i] && offset == l.offsets[i] && size == l.sizes[i]) continue;
+        if (t && l.small[i] && t->_res.cpu_ptr && l.small[i]->_res.cpu_ptr) {  // setVertexBytes both times: the driver's own copies, which never change
+            same = size == l.sizes[i] && !memcmp((const uint8_t *)t->_res.cpu_ptr + offset, (const uint8_t *)l.small[i]->_res.cpu_ptr + l.offsets[i], (size_t)size);
+            continue;
+        }
+        const uint64_t bytes = [self _repeatBytes:i];
+        known = bytes && size >= bytes && l.sizes[i] >= bytes && l.later.places < kNMV2RepeatPlaces && (b || t->_res.cpu_ptr) && (l.buffers[i] || (l.small[i] && l.small[i]->_res.cpu_ptr));
+        if (known) l.later.place[l.later.places++] = {{l.buffers[i], b}, {l.small[i], t}, {l.offsets[i], offset}, bytes};
+    }
+    if (same && known && !l.later.places) {
+        counts[kNMV2RepeatSame] += 1u;
+        return drop ? kNMV2DrawSkip : kind;
+    }
+    if (!same || !known) {
+        counts[same ? kNMV2RepeatUnknown : kNMV2RepeatFirst] += 1u;
+        l.later.places = 0u;
+    }
+    return kind;
+}
+// After it is recorded and counted.
+- (void)_repeatDrawn:(NMV2DrawAgain)kind {
+    if (kind == kNMV2DrawAlways || !_repeatLast) return;
+    NMV2RepeatLast &l = *_repeatLast;
+    if (kind == kNMV2DrawNothing) {  // mode 2 only: as if it were not there
+        if (l.draws + 1u == _cmdBuf->_diagDrawCount) l.draws += 1u;
+        return;
+    }
+    if (l.later.places) {
+        uint32_t pass = 0u;
+        const int32_t number = nm_v2_batch_mark_draw(_cmdBuf->_batch, &pass);
+        if (number >= 0) {
+            l.later.batch = _cmdBuf->_batch;
+            l.later.number = (uint32_t)number;
+            _cmdBuf->_repeatDraws.push_back(l.later);
+        }
+        l.later.places = 0u;
+    }
+    l.state = l.next;
+    l.valid = l.state.views <= kNMV2MaxViewports && l.state.clips <= kNMV2MaxViewports;
+    if (!l.valid) return;
+    memcpy(l.views, _slots->viewports, l.state.views * sizeof l.views[0]);
+    memcpy(l.clips, _slots->scissors, l.state.clips * sizeof l.clips[0]);
+    for (uint32_t m = _vsBufMask; m; m &= m - 1u) {
+        const uint32_t i = (uint32_t)__builtin_ctz(m);
+        l.buffers[i] = _slots->vertexBuffers[i];
+        l.small[i] = l.buffers[i] ? nil : _slots->vertexTransientBuffers[i];
+        l.offsets[i] = _slots->vertexOffsets[i];
+        l.sizes[i] = _slots->vertexSizes[i];
+        l.strides[i] = _slots->vertexAttributeStrides[i];
+    }
+    l.draws = _cmdBuf->_diagDrawCount;
+}
+
 - (void)drawPrimitives:(MTLPrimitiveType)primitiveType
            vertexStart:(NSUInteger)vertexStart
            vertexCount:(NSUInteger)vertexCount
@@ -40108,12 +40395,15 @@ static NMV2DropKind nm_v2_drop_kind(__unsafe_unretained NMV2RenderPipelineState 
     drawTail.draw_count = (uint32_t)vertexCount;
     drawTail.draw_instance_count = (uint32_t)instanceCount;
     drawTail.draw_base_instance = (uint32_t)baseInstance;
+    const NMV2DrawAgain again = _repeats ? [self _repeatBefore:drawTail] : kNMV2DrawAlways;
+    if (again == kNMV2DrawSkip) return;
     const BOOL note = _drop && [self _dropWanted:pt count:vertexCount instances:instanceCount];
     if (![self _flushDrawStateAndCommitDraw:&drawTail]) return;
     if (note) [self _noteDrop:drawTail indices:nil];
     _hasDrawnInPass = YES;
     _cmdBuf->_diagDrawCount += 1u;
     _cmdBuf->_hasGpuCommands = YES;
+    if (again) [self _repeatDrawn:again];
 }
 
 - (void)drawPrimitives:(MTLPrimitiveType)primitiveType
@@ -40201,6 +40491,30 @@ static NMV2DropKind nm_v2_drop_kind(__unsafe_unretained NMV2RenderPipelineState 
     uint32_t prFlags = 0u;
     if (!_primitiveRestartEnabled) prFlags |= NM_PRIM_RESTART_FLAG_DISABLE;
     if (_hasCustomPrimitiveRestartIndex) prFlags |= NM_PRIM_RESTART_FLAG_CUSTOM_INDEX;
+    NMV2DrawTail drawTail;
+    const auto fill = [&] {
+        drawTail = {};
+        drawTail.flags = NM_V2_DRAW_BUNDLE_DRAW_INDEXED;
+        drawTail.draw_prim_type = pt;
+        drawTail.draw_count = (uint32_t)indexCount;
+        drawTail.draw_instance_count = (uint32_t)instanceCount;
+        drawTail.draw_base_instance = (uint32_t)baseInstance;
+        drawTail.draw_vertex_offset = (int32_t)baseVertex;
+        drawTail.draw_index_type = it;
+        drawTail.draw_idx_id = ib->_res.token_id;
+        drawTail.draw_idx_gen = ib->_res.token_generation;
+        drawTail.draw_idx_kind = ib->_res.token_kind;
+        drawTail.draw_idx_flags = ib->_res.token_flags;
+        drawTail.draw_idx_offset = (uint64_t)indexBufferOffset;
+        drawTail.draw_prim_restart_flags = prFlags;
+        drawTail.draw_prim_restart_index = _primitiveRestartIndex;
+    };
+    NMV2DrawAgain again = kNMV2DrawAlways;
+    if (_repeats) {
+        fill();
+        again = [self _repeatBefore:drawTail];
+        if (again == kNMV2DrawSkip) return;
+    }
 
     // R14-2 fast-path: consecutive pure indexed draws with zero dirty render state (e.g. Sodium
     // `glMultiDrawElementsBaseVertex`) batch inline into `_pendingIndexedDraws[64]`, avoiding 4 KiB
@@ -40222,7 +40536,7 @@ static NMV2DropKind nm_v2_drop_kind(__unsafe_unretained NMV2RenderPipelineState 
          _pipeline->_fsReflectedSlotMask[2] | _pipeline->_fsReflectedSlotMask[3]) == 0ULL &&
         _pipeline->_fsInlineSamplerCount == 0u && _pipeline->_fsArgbufTpPtrCount == 0u &&
         _pipeline->_fsFbFetchMask == 0u;
-    if (!nm_v2_disable_multi_draw() && !note && _hasDrawnInPass && !_ended && _slots && _cmdBuf && _cmdBuf->_batch && _pipeline &&
+    if (!nm_v2_disable_multi_draw() && !note && !again && _hasDrawnInPass && !_ended && _slots && _cmdBuf && _cmdBuf->_batch && _pipeline &&
         _pipeline->_vsRes.token_id != 0 && _pipeline->_fsRes.token_id != 0 &&
         !_pipelineStateDirty && !_viewportScissorDirty && !_blendColorDirty &&
         !_depthBiasDirty && !_depthStencilDirty &&
@@ -40306,26 +40620,13 @@ static NMV2DropKind nm_v2_drop_kind(__unsafe_unretained NMV2RenderPipelineState 
     }
 
 regularIndexed:
-    NMV2DrawTail drawTail{};
-    drawTail.flags = NM_V2_DRAW_BUNDLE_DRAW_INDEXED;
-    drawTail.draw_prim_type = pt;
-    drawTail.draw_count = (uint32_t)indexCount;
-    drawTail.draw_instance_count = (uint32_t)instanceCount;
-    drawTail.draw_base_instance = (uint32_t)baseInstance;
-    drawTail.draw_vertex_offset = (int32_t)baseVertex;
-    drawTail.draw_index_type = it;
-    drawTail.draw_idx_id = ib->_res.token_id;
-    drawTail.draw_idx_gen = ib->_res.token_generation;
-    drawTail.draw_idx_kind = ib->_res.token_kind;
-    drawTail.draw_idx_flags = ib->_res.token_flags;
-    drawTail.draw_idx_offset = (uint64_t)indexBufferOffset;
-    drawTail.draw_prim_restart_flags = prFlags;
-    drawTail.draw_prim_restart_index = _primitiveRestartIndex;
+    fill();
     if (![self _flushDrawStateAndCommitDraw:&drawTail]) return;
     if (note) [self _noteDrop:drawTail indices:ib];
     _hasDrawnInPass = YES;
     _cmdBuf->_diagDrawCount += 1u;
     _cmdBuf->_hasGpuCommands = YES;
+    if (again) [self _repeatDrawn:again];
 }
 
 - (void)drawIndexedPrimitives:(MTLPrimitiveType)primitiveType
@@ -50965,6 +51266,29 @@ extern "C" NSDictionary<NSString *, NSNumber *> *nm_v2_host_test_drop_counts(voi
     memset(gNMV2Drop, 0, sizeof gNMV2Drop);
     os_unfair_lock_unlock(&gNMV2DropLock);
     return all;
+}
+// NATIVE_METAL_DROP_REPEATS: the counters since the last call, and the proof alone.
+extern "C" NSDictionary<NSString *, NSNumber *> *nm_v2_host_test_repeat_counts(void) {
+    NSMutableDictionary *all = [NSMutableDictionary dictionary];
+    os_unfair_lock_lock(&gNMV2RepeatLock);
+    for (uint32_t i = 0; i < kNMV2RepeatCounts; ++i) all[@(kNMV2RepeatNames[i])] = @(gNMV2Repeat[i]);
+    memset(gNMV2Repeat, 0, sizeof gNMV2Repeat);
+    os_unfair_lock_unlock(&gNMV2RepeatLock);
+    return all;
+}
+extern "C" uint32_t nm_v2_host_test_stencil_twice(id<MTLDepthStencilState> state, uint32_t frontRef, uint32_t backRef) {
+    NMV2DepthStencilState *ds = (NMV2DepthStencilState *)state;
+    const NMV2StencilSide side[2] = {{ds->_stencilFrontWord, ds->_stencilFrontReadMask, ds->_stencilFrontWriteMask, (uint8_t)frontRef},
+                                     {ds->_stencilBackWord, ds->_stencilBackReadMask, ds->_stencilBackWriteMask, (uint8_t)backRef}};
+    return nm_v2_stencil_twice(side, ds->_depthTestEnable != 0u);
+}
+extern "C" void nm_v2_host_test_set_vertex_reads(id<MTLFunction> fn, uint32_t slots, uint32_t uboSlot, uint32_t uboBytes, uint32_t writes) {  // a constant of known size
+    NMV2Function *f = (NMV2Function *)fn;
+    f->_usedBufSlotMask = f->_directBindlessBufMask = slots;
+    f->_rwBufSlotMask = writes;
+    if (!uboBytes) return;
+    f->_uboSlotMask = 1u << uboSlot;
+    f->_uboSlotSizes[uboSlot] = uboBytes;
 }
 extern "C" uint32_t nm_v2_host_test_color0(id<MTLRenderPipelineState> pso) {  // format and write mask
     const NmV2RenderPipelineMrtState &m = ((NMV2RenderPipelineState *)pso)->_mrtExt.mrts[0];
