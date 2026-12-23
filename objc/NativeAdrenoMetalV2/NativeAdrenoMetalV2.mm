@@ -27813,6 +27813,7 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
             }
             _videoLease = nil;
         }
+        if (gpuTsSpanSec >= 0.0) _gpuStartTime = nowSec - gpuTsSpanSec;
         if (_gpuStartTime == 0.0) _gpuStartTime = nowSec;
         if (_kernelEndTime == 0.0) _kernelEndTime = nowSec;
         if (_kernelStartTime == 0.0) _kernelStartTime = nowSec;
