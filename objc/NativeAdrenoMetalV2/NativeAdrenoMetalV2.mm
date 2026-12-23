@@ -1190,22 +1190,6 @@ static inline NSUInteger nm_v2_effective_sample_count(NSUInteger requested, uint
     return (nm_v2_single_sample_enabled(chipId) && s > 1) ? 1 : s;
 }
 
-// Default GPU priority pair (MTLGPUPriority numbering):
-//   0 = High (Ring 0), 1 = Normal (A740: Ring 0 under gpu-preempt=1, Ring 1 under gpu-preempt=2),
-//   2 = Low (A750 client default: Ring 1), 3 = Disabled (background only, always Ring 1).
-static inline void nm_v2_default_gpu_priorities_for_chip(bool isCompositor,
-                                                         uint32_t chipId,
-                                                         uint32_t *outFg,
-                                                         uint32_t *outBg) {
-    if (outFg) *outFg = isCompositor ? 0u : ((chipId == NM_ADRENO750_CHIP_ID) ? 2u : 1u);
-    if (outBg) *outBg = isCompositor ? 0u : 3u;
-}
-static inline void nm_v2_default_gpu_priorities(bool isCompositor,
-                                                uint32_t *outFg,
-                                                uint32_t *outBg) {
-    nm_v2_default_gpu_priorities_for_chip(isCompositor, NM_ADRENO740_CHIP_ID, outFg, outBg);
-}
-
 // Chip/platform-aware scheduled-time CAMetalDrawable presentation policy:
 // Explicit rollback via NATIVE_METAL_PRESENT_CPU_SYNC=1, NATIVE_METAL_POST_COMPLETE_PRESENT=1,
 // or NATIVE_METAL_SCHEDULED_PRESENT=0 disables scheduled-time presentation; explicit
@@ -51733,12 +51717,6 @@ extern "C" uint32_t nm_v2_host_test_set_chip_id(id<MTLDevice> device, uint32_t c
 extern "C" BOOL nm_v2_host_test_scheduled_present_enabled(id<MTLDevice> device) {
     NMV2DeviceState *st = nm_v2_state(device);
     return nm_v2_scheduled_present_enabled_for_device(nm_v2_state_chip_id(st), st ? st->_dev : nullptr);
-}
-
-extern "C" void nm_v2_host_test_default_gpu_priorities(BOOL isCompositor,
-                                                       uint32_t *outFg,
-                                                       uint32_t *outBg) {
-    nm_v2_default_gpu_priorities(isCompositor ? true : false, outFg, outBg);
 }
 
 #if NM_V2_HAS_AIR_REFLECTION_TYPES
