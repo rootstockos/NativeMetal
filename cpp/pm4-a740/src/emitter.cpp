@@ -405,6 +405,15 @@ bool gen8_fb_skip_barriers() {
     return !every && gen8_fb_order();
 }
 
+// NATIVE_METAL_A810_FB_TILES=1: a pass with up to three draws that reads its target is drawn in tiles, however many.
+bool a810_fb_tiles_kept() {
+    static const bool kept = []() {
+        const char *e = getenv("NATIVE_METAL_A810_FB_TILES");
+        return e && e[0] != '\0' && e[0] != '0';
+    }();
+    return kept;
+}
+
 // Adreno 810: a pass that drops one of its color targets at the end runs direct too when it has several draws and many tiles. Without
 // binning every tile repeats every draw: a full-screen map pass took a second that way. NATIVE_METAL_A810_REPLAY=1 keeps it in tiles.
 bool a810_replay_kept() {
@@ -6036,8 +6045,14 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                         // passes replay every draw & WFI across every tile. With HW VSC active on A750,
                         // keep multi-MRT / depth / cleared 3D deferred subpasses in on-chip 3 MiB GMEM!
                         bool fb_fetch_pre_vsc_demote = false;
+                        // The A810's tiles are 256 KiB: a pass over a screen's picture that is kept loads and stores up to 52 of them for
+                        // whatever it draws, more than the draws cost. Passes that read nothing go the same way at this many tiles.
+                        const bool a810_kept_picture =
+                            limits.chip_id == NM_ADRENO810_CHIP_ID && !a810_fb_tiles_kept() && !preferGmem1x &&
+                            (rp.sample_count ? rp.sample_count : 1u) == 1u && rp.color_count == 1u && !rp.has_depth_stencil &&
+                            rp.colors[0].load_action == NM_LOAD_ACTION_LOAD && rp.colors[0].store_action == NM_STORE_ACTION_STORE;
                         auto fetches_too_much_for_tiles = [&](uint32_t tiles, uint32_t draws) -> bool {
-                            return tiles > 4u && (draws >= 4u || fb_fetch_barrier_count >= 2u ||
+                            return tiles > 4u && (a810_kept_picture || draws >= 4u || fb_fetch_barrier_count >= 2u ||
                                                   static_cast<uint64_t>(fb_fetch_barrier_count) * tiles > 12ULL);
                         };
                         if (is_fb_fetch_pass) {

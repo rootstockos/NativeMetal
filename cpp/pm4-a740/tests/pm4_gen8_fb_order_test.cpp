@@ -582,6 +582,112 @@ bool lrz_without_buffer(uint32_t size, bool load, bool stencil) {
     return pass;
 }
 
+// A few draws over a kept picture that is compressed and as large as a screen, the first one reads it. Tiles would load and store all of
+// it, or all that the draws' scissors reach. NATIVE_METAL_A810_FB_TILES=1: tiles, as long as the other rules allow it.
+struct Rect { uint32_t x, y, w, h; };
+bool few_draws_that_read(const char *name, const std::vector<Rect> &clips, uint32_t load, uint32_t colors, bool direct, bool changed) {
+    constexpr uint64_t gen = 7;
+    constexpr uint32_t W = 1170u, H = 2592u;
+    const char *e = std::getenv("NATIVE_METAL_A810_FB_TILES");
+    if (changed && e && e[0] == '1') direct = false;
+    NmA740Ubwc4Layout ubwc{};
+    assert(nm_a740_compute_ubwc4_layout(W, H, NM_FMT_BGRA8_UNORM, 1u, 1u, 1u, &ubwc) == NM_EMIT_OK);
+    std::vector<NmResourceDescriptor> ress;
+    for (uint32_t i = 0; i < 2u; ++i) ress.push_back(make_res(1u + i, NM_RES_TEXTURE_2D, 0x1C0000000ull + i * 0x4000000ull, ubwc.total_bo_bytes, gen, NM_FMT_BGRA8_UNORM, W, H, ubwc.pixel_pitch, NM_LAYOUT_UBWC_4));
+    for (uint32_t i = 0; i < 2u; ++i) ress.push_back(make_res(3u + i, NM_RES_SHADER_BINARY, 0x1D8000000ull + i * 0x10000ull, 4096, gen));
+    NmRenderPassBeginPayload rp{};
+    rp.render_width = W;
+    rp.render_height = H;
+    rp.sample_count = rp.reserved = 1;
+    rp.render_mode = NM_RENDER_MODE_GMEM;
+    rp.color_count = colors;
+    for (uint32_t i = 0; i < colors; ++i) {
+        auto &a = rp.colors[i];
+        a.va = ress[i].gpu_addr.va;
+        a.width = W;
+        a.height = H;
+        a.pixel_format = NM_FMT_BGRA8_UNORM;
+        a.layout = NM_LAYOUT_UBWC_4;
+        a.stride_bytes = ubwc.pixel_pitch;
+        a.size_bytes = ubwc.total_bo_bytes;
+        a.load_action = load;
+        a.store_action = NM_STORE_ACTION_STORE;
+    }
+    NmRenderPipelinePayload pso{};
+    pso.vs_va = ress[2].gpu_addr.va;
+    pso.fs_va = ress[3].gpu_addr.va;
+    pso.vs_constlen_vec4s = pso.fs_constlen_vec4s = 4;
+    pso.vs_instrlen = pso.fs_instrlen = 2;
+    pso.vs_full_regs = pso.fs_full_regs = 2;
+    pso.vpc_stride = 4;
+    pso.psize_loc = 255;
+    pso.vs_out_count = 1;
+    pso.ps_ij_persp_pixel_regid = 0xFC;
+    pso.sample_count = 1;
+    pso.mrt0_format = NM_FMT_BGRA8_UNORM;
+    pso.color_write_mask = 0xFu;
+
+    std::vector<uint8_t> pay;
+    std::vector<NmCommandRecord> cmds;
+    auto cmd = [&](uint16_t op) -> NmCommandRecord & {
+        NmCommandRecord r{};
+        r.opcode = op;
+        r.flags = op == NM_CMD_END_PASS ? NM_CMD_FLAG_SAFE_SPLIT_POINT : NM_CMD_FLAG_IN_UNSPLITTABLE_PASS;
+        r.pass_id = 1;
+        cmds.push_back(r);
+        return cmds.back();
+    };
+    auto with = [&](NmCommandRecord &r, const auto &v) {
+        while (pay.size() % 8u) pay.push_back(0u);
+        r.payload_offset = static_cast<uint32_t>(pay.size());
+        r.payload_bytes = sizeof(v);
+        pay.resize(pay.size() + sizeof(v));
+        std::memcpy(pay.data() + r.payload_offset, &v, sizeof(v));
+    };
+    auto &bp = cmd(NM_CMD_BEGIN_PASS);
+    bp.resource_count = colors;
+    bp.inline_args[0] = bp.inline_args[1] = 1;
+    with(bp, rp);
+    for (size_t i = 0; i < clips.size(); ++i) {
+        pso.fs_flags = i ? 0u : 1u << 8u;  // the first reads color(0), and nothing is drawn before it: no barrier
+        auto &bind = cmd(NM_CMD_BIND_RENDER_PIPELINE);
+        bind.resource_start = 2;
+        bind.resource_count = 2;
+        with(bind, pso);
+        NmViewportScissorPayload vp{};
+        vp.width = W;
+        vp.height = H;
+        vp.zfar = 1.0f;
+        vp.scissor_x = clips[i].x;
+        vp.scissor_y = clips[i].y;
+        vp.scissor_w = clips[i].w;
+        vp.scissor_h = clips[i].h;
+        vp.viewport_count = 1;
+        with(cmd(NM_CMD_SET_VIEWPORT_SCISSOR), vp);
+        auto &d = cmd(NM_CMD_DRAW_PRIMITIVES);
+        d.inline_args[0] = NM_PRIM_TRIANGLE_LIST;
+        d.inline_args[1] = 6ull << 32u;
+        d.inline_args[2] = 1;
+    }
+    cmd(NM_CMD_END_PASS).inline_args[0] = 1;
+    nm::pm4::IbLimits lim{};
+    lim.emit_ib1_preamble = false;
+    lim.max_dwords_per_ib = 1000000u;  // as the driver sets it: with the default 52 tiles are too many words
+    lim.enable_gmem_ib2 = true;
+    NmPm4PassEmitStats stats{};
+    nm_pm4_a740_reset_pass_emit_stats();
+    const auto batch = build_batch(gen, cmds, ress, {}, {}, pay);
+    nm::pm4::SegmentedBatch sb{};
+    const auto st = nm::pm4::emit_command_batch(batch.data(), batch.size(), gen, lim, sb);
+    nm_pm4_a740_get_pass_emit_stats(&stats);
+    NmA740GmemTilePlan plan{};
+    assert(nm_a740_plan_gmem_tiles_mrt_for_chip_ex(NM_ADRENO810_CHIP_ID, &rp, nullptr, 0u, nullptr, &plan) == NM_EMIT_OK);
+    const bool pass = st == NM_EMIT_OK && stats.sysmem_emitted == (direct ? 1u : 0u) && stats.gmem_emitted == (direct ? 0u : 1u);
+    std::printf("%s %s, %zu draws: status %d, %llu passes tiled, %llu direct; the target has %u tiles of %ux%u\n", pass ? "PASS" : "FAIL", name, clips.size(), static_cast<int>(st),
+                (unsigned long long)stats.gmem_emitted, (unsigned long long)stats.sysmem_emitted, plan.total_tiles, plan.bin_w, plan.bin_h);
+    return pass;
+}
+
 }  // namespace
 
 // nm_pm4_a740_pass_samples_arm: the time when the pass begins, after every other draw and when it ends, and not one command more. A tiled pass
@@ -678,5 +784,13 @@ int main() {
     }
     ok = compute_threadsize() && ok;
     for (uint32_t size : {64u, 256u}) for (bool load : {false, true}) for (bool stencil : {false, true}) ok = lrz_without_buffer(size, load, stencil) && ok;
+    const Rect all{0u, 0u, 1170u, 2592u}, label{0u, 910u, 386u, 264u}, small{0u, 0u, 100u, 60u};
+    ok = few_draws_that_read("loaded, two over all of it", {label, all, all}, NM_LOAD_ACTION_LOAD, 1u, true, true) && ok;
+    ok = few_draws_that_read("loaded, one over all of it", {label, all}, NM_LOAD_ACTION_LOAD, 1u, true, true) && ok;
+    ok = few_draws_that_read("loaded, over all of it", {all}, NM_LOAD_ACTION_LOAD, 1u, true, true) && ok;
+    ok = few_draws_that_read("loaded, in a corner", {small, small, small}, NM_LOAD_ACTION_LOAD, 1u, false, false) && ok;
+    ok = few_draws_that_read("loaded, two targets", {label, all, all}, NM_LOAD_ACTION_LOAD, 2u, false, false) && ok;
+    ok = few_draws_that_read("cleared, two over all of it", {label, all, all}, NM_LOAD_ACTION_CLEAR, 1u, false, false) && ok;
+    ok = few_draws_that_read("loaded, three over all of it", {label, all, all, all}, NM_LOAD_ACTION_LOAD, 1u, true, false) && ok;
     return ok ? 0 : 1;
 }
