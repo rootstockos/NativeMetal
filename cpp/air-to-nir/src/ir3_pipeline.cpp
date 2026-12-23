@@ -568,6 +568,46 @@ bool is_known_nonneg_i32(nir_def *d, int depth = 0) {
     return false;
 }
 
+// Whether a condition that differs per thread contains a check that is the same for all of them: `if (p && x > 100)`, in one of the ways a compiler
+// writes it (and, or, not, a select, a phi after an `if`). Such a check can be the null check of the pointer that is read below it, so a load below it
+// must not move above it. A comparison counts as one thing: `x > limit` has no uniform part, although `limit` is uniform.
+bool condition_has_uniform_part(nir_def *condition) {
+    std::vector<nir_def *> work = {condition};
+    std::unordered_set<nir_def *> seen;
+    while (!work.empty()) {
+        nir_def *d = work.back();
+        work.pop_back();
+        if (!d) return true;
+        if (!seen.insert(d).second) continue;
+        nir_instr *ins = nir_def_instr(d);
+        if (ins->type == nir_instr_type_load_const || ins->type == nir_instr_type_undef) continue;
+        if (!d->divergent) return true;
+        if (ins->type == nir_instr_type_phi) {
+            nir_cf_node *before = nir_cf_node_prev(&ins->block->cf_node);
+            if (!before || before->type != nir_cf_node_if) return true;   // from a loop: not followed
+            work.push_back(nir_cf_node_as_if(before)->condition.ssa);
+            nir_foreach_phi_src (src, nir_instr_as_phi(ins)) work.push_back(src->src.ssa);
+        } else if (ins->type == nir_instr_type_alu) {
+            nir_alu_instr *alu = nir_instr_as_alu(ins);
+            const unsigned n = nir_op_infos[alu->op].num_inputs;
+            bool logic = true;
+            switch (alu->op) {
+                case nir_op_iand: case nir_op_ior: case nir_op_ixor: case nir_op_inot: case nir_op_bcsel: case nir_op_mov:
+                case nir_op_b2b1: case nir_op_b2b32: case nir_op_b2i8: case nir_op_b2i16: case nir_op_b2i32: case nir_op_b2i64:
+                    break;
+                case nir_op_ieq: case nir_op_ine:   // of two conditions, or of a number that stands for one and 0 or 1
+                    logic = alu->src[0].src.ssa->bit_size == 1u || nir_src_is_const(alu->src[0].src) || nir_src_is_const(alu->src[1].src);
+                    break;
+                default:
+                    logic = false;
+                    break;
+            }
+            if (logic) for (unsigned i = 0; i < n; ++i) work.push_back(alu->src[i].src.ssa);
+        }
+    }
+    return false;
+}
+
 void mark_speculatable_global_const_loads(nir_shader *nir);
 
 // Hoist uniform-if-guarded constant-buffer global loads that are nested inside an
@@ -914,6 +954,7 @@ void hoist_uniform_if_const_loads(nir_shader *nir, bool aggressive, uint32_t max
                 };
                 std::vector<EncIf> chain;
                 bool in_loop = false;
+                bool null_check = false;   // possibly, inside a divergent condition: then nothing moves above it
                 nir_cf_node *node = block->cf_node.parent;
                 while (node && node->type != nir_cf_node_function) {
                     if (node->type == nir_cf_node_loop) {
@@ -926,11 +967,12 @@ void hoist_uniform_if_const_loads(nir_shader *nir, bool aggressive, uint32_t max
                         nir_block *lt = nir_if_last_then_block(pif);
                         const bool in_then = (block->index >= ft->index && block->index <= lt->index);
                         const bool div = !pif->condition.ssa || pif->condition.ssa->divergent;
+                        if (div && condition_has_uniform_part(pif->condition.ssa)) null_check = true;
                         chain.push_back(EncIf{pif, in_then, div});
                     }
                     node = node->parent;
                 }
-                if (in_loop || chain.size() < 2u) continue;
+                if (in_loop || null_check || chain.size() < 2u) continue;
                 std::reverse(chain.begin(), chain.end()); // outermost -> innermost
 
                 int outer_div_idx = -1;
@@ -1218,6 +1260,7 @@ void mark_speculatable_global_const_loads(nir_shader *nir) {
             } else if (node->type == nir_cf_node_if) {
                 nir_if *nif = nir_cf_node_as_if(node);
                 if (!nif->condition.ssa || !nif->condition.ssa->divergent) return false;
+                if (condition_has_uniform_part(nif->condition.ssa)) return false;
             }
             node = node->parent;
         }
@@ -1378,12 +1421,172 @@ void mark_speculatable_global_const_loads(nir_shader *nir) {
     }
 }
 
+// Raw addresses: what a shader does through a pointer it read from memory (tier-2 argument buffers, linked structures). Where Metal has nil the
+// pointer is 0, and Apple's GPU then reads 0 and drops the write. Here such an access faults on the SMMU, and one with a small offset can reach the
+// kernel's own pages, which lie below 4 GiB in every address space; no buffer of a program does. So an access runs only where the upper half of its
+// pointer is not 0; otherwise a load or an atomic gives 0 and nothing is written.
+//
+// Loads that may be speculated and whose address is uniform stay as they are: the preamble does them once per draw, and it cannot branch.
+//
+// Accesses through the same pointer that follow each other share one `if`. It stands where the last of them was, so the others move down past
+// instructions that neither use their results nor touch memory.
+bool raw_guard_enabled() {
+    const char *e = std::getenv("NATIVE_METAL_RAW_GUARD");
+    return !e || e[0] != '0';
+}
+
+// The pointer that `addr` starts from: the one 64-bit term of the sum that is not a widened index or a constant. If that is not clear, `addr` itself.
+nir_scalar raw_pointer_of(nir_def *addr) {
+    auto is_offset = [](auto &self, nir_scalar s, int depth) -> bool {
+        s = nir_scalar_chase_movs(s);
+        if (nir_scalar_is_const(s)) return true;
+        if (depth > 6 || !nir_scalar_is_alu(s)) return false;
+        switch (nir_scalar_alu_op(s)) {
+            case nir_op_u2u64:
+            case nir_op_i2i64:
+            case nir_op_b2i64:
+                return true;
+            case nir_op_ishl:
+            case nir_op_ishr:
+            case nir_op_ushr:
+            case nir_op_ineg:
+                return self(self, nir_scalar_chase_alu_src(s, 0), depth + 1);
+            case nir_op_imul:
+            case nir_op_iadd:
+            case nir_op_isub:
+            case nir_op_iand:
+            case nir_op_ior:
+                return self(self, nir_scalar_chase_alu_src(s, 0), depth + 1) &&
+                       self(self, nir_scalar_chase_alu_src(s, 1), depth + 1);
+            default:
+                return false;
+        }
+    };
+    const nir_scalar whole = nir_scalar_chase_movs(nir_get_scalar(addr, 0));
+    std::vector<nir_scalar> work = {whole};
+    nir_scalar pointer = whole;
+    unsigned pointers = 0u;
+    for (int steps = 0; !work.empty(); ++steps) {
+        if (steps == 32) return whole;
+        const nir_scalar s = nir_scalar_chase_movs(work.back());
+        work.pop_back();
+        if (is_offset(is_offset, s, 0)) continue;
+        if (nir_scalar_is_alu(s) && nir_scalar_alu_op(s) == nir_op_iadd) {
+            work.push_back(nir_scalar_chase_alu_src(s, 0));
+            work.push_back(nir_scalar_chase_alu_src(s, 1));
+            continue;
+        }
+        pointer = s;
+        ++pointers;
+    }
+    return pointers == 1u ? pointer : whole;
+}
+
+void guard_null_raw_access(nir_shader *nir) {
+    if (!raw_guard_enabled()) return;
+
+    struct Group {
+        nir_scalar pointer;
+        std::vector<nir_intrinsic_instr *> members;
+    };
+    bool any = false;
+    nir_divergence_analysis(nir);
+    nir_foreach_function_impl (impl, nir) {
+        std::vector<Group> groups;
+        nir_foreach_block (block, impl) {
+            bool open = false;   // groups.back() can still take an access of this block
+            nir_foreach_instr (instr, block) {
+                nir_def *addr = nullptr;
+                nir_intrinsic_instr *intr =
+                    instr->type == nir_instr_type_intrinsic ? nir_instr_as_intrinsic(instr) : nullptr;
+                if (intr) {
+                    switch (intr->intrinsic) {
+                        case nir_intrinsic_load_global:
+                        case nir_intrinsic_load_global_constant:
+                            addr = intr->src[0].ssa;
+                            if ((nir_intrinsic_access(intr) & ACCESS_CAN_SPECULATE) && !addr->divergent) addr = nullptr;
+                            break;
+                        case nir_intrinsic_global_atomic:
+                        case nir_intrinsic_global_atomic_swap:
+                            addr = intr->src[0].ssa;
+                            break;
+                        case nir_intrinsic_store_global:
+                            addr = intr->src[1].ssa;
+                            break;
+                        default:
+                            break;
+                    }
+                }
+                if (open) {
+                    bool uses = false;
+                    for (nir_intrinsic_instr *m : groups.back().members) {
+                        if (!nir_intrinsic_infos[m->intrinsic].has_dest) continue;
+                        nir_foreach_use (use, &m->def) {
+                            if (nir_src_use_instr(use) == instr) uses = true;
+                        }
+                    }
+                    const bool still = instr->type == nir_instr_type_alu || instr->type == nir_instr_type_load_const ||
+                                       instr->type == nir_instr_type_undef || (intr && nir_intrinsic_can_reorder(intr));
+                    if (uses || (!addr && !still)) open = false;
+                }
+                if (!addr || addr->bit_size != 64u || addr->num_components != 1u) continue;
+                const nir_scalar pointer = raw_pointer_of(addr);
+                if (!open || !nir_scalar_equal(groups.back().pointer, pointer)) {
+                    groups.push_back(Group{pointer, {}});
+                    open = true;
+                }
+                groups.back().members.push_back(intr);
+            }
+        }
+        if (groups.empty()) continue;
+
+        nir_builder b = nir_builder_create(impl);
+        std::unordered_map<nir_def *, nir_def *> guarded;   // a guarded load -> its value after the `if`; it can be a later group's pointer
+        for (Group &g : groups) {
+            if (auto it = guarded.find(g.pointer.def); it != guarded.end()) g.pointer.def = it->second;
+            b.cursor = nir_before_instr(&g.members.back()->instr);
+            nir_def *high = nir_unpack_64_2x32_split_y(&b, nir_mov_scalar(&b, g.pointer));
+            std::vector<nir_def *> zeros;
+            for (nir_intrinsic_instr *m : g.members) {
+                zeros.push_back(nir_intrinsic_infos[m->intrinsic].has_dest
+                                    ? nir_imm_zero(&b, m->def.num_components, m->def.bit_size)
+                                    : nullptr);
+            }
+            nir_if *valid = nir_push_if(&b, nir_ine_imm(&b, high, 0));
+            for (nir_intrinsic_instr *m : g.members) {
+                nir_instr_remove(&m->instr);
+                nir_builder_instr_insert(&b, &m->instr);
+            }
+            nir_pop_if(&b, valid);
+            for (size_t i = 0; i < g.members.size(); ++i) {
+                if (!zeros[i]) continue;
+                nir_def *def = &g.members[i]->def;
+                nir_def *phi = nir_if_phi(&b, def, zeros[i]);
+                guarded[def] = phi;
+                nir_foreach_use_including_if_safe (use, def) {
+                    if (!nir_src_is_if(use) && nir_src_use_instr(use) == nir_def_instr(phi)) continue;
+                    nir_src_rewrite(use, phi);
+                }
+            }
+        }
+        nir_progress(true, impl, nir_metadata_none);
+        any = true;
+    }
+    if (any) {
+        nir_opt_copy_prop(nir);
+        nir_opt_algebraic(nir);
+        nir_opt_cse(nir);
+        nir_opt_dce(nir);
+    }
+}
+
 // Lower load_global/load_global_constant/store_global directly to Adreno gen7 load_global_ir3 /
 // store_global_ir3 with split (base64, off32, .base=imm) BEFORE ir3_nir_lower_64b_global (which
 // hardcodes offset=0 and forces software 64-bit carry propagation for every offset!).
 // Unlocks hardware ldg/stg imm13, ldg.a/stg.a g[base + off32 + imm8], and ldg.k bulk copies.
 void lower_global_to_ir3_base_offset(nir_shader *nir) {
     if (legacy_v34_mode()) return;
+    guard_null_raw_access(nir);   // last: nothing after this marks or hoists a raw load
     static const bool s_enable = []() {
         const char *e = std::getenv("NM_AIR_GLOBAL_IR3_ADDR");
         return !e || !e[0] || e[0] != '0';
@@ -11739,6 +11942,7 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
     // the fallback whenever it strictly reduces pvtmem_size.
     if (pre_global_ir3_nir) {
         if (v->pvtmem_size > 0u) {
+            guard_null_raw_access(pre_global_ir3_nir);
             lower_ssbo_aligned_offset_shift(pre_global_ir3_nir);
             if (!legacy_v34_mode()) loop_iv_strength_reduce(pre_global_ir3_nir);
             mark_nonuniform_bindless_accesses(pre_global_ir3_nir);

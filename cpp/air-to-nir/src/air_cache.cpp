@@ -572,6 +572,8 @@ NmAirStatus nm_air_cache_compute_key(uint32_t chip_id,
     put_lstr(buf, nm_air_compiler_revision());
     const char *ir3_dbg = std::getenv("IR3_SHADER_DEBUG");
     put_lstr(buf, ir3_dbg ? ir3_dbg : "");
+    const char *raw_guard = std::getenv("NATIVE_METAL_RAW_GUARD");   // guard_null_raw_access
+    put_u8(buf, raw_guard && raw_guard[0] == '0' ? 0u : 1u);
     put_u32(buf, req->flags & kSemanticCompileFlagsMask);
     for (int i = 0; i < 3; ++i) put_u32(buf, req->local_size_override[i]);
     put_u32(buf, req->global_addr_buffer_mask);

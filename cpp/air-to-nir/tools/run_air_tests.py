@@ -298,7 +298,13 @@ def main():
         subprocess.check_call(mesa_cxxflags + [os.path.join(AIR_DIR, "tests", "test_air_cache.cpp")] + cache_objs + mesa_libs + ["-o", cache_bin])
         subprocess.check_call([cache_bin, args.boundary_metallib, args.suite_metallib, cache_dir])
 
-        # 6. Targeted Pass B1+B2 (v6) synthetic AIR IR unit tests (ASan/UBSan + nir_validate + live IR3)
+        # 6. Raw accesses through nil: random programs before and after guard_null_raw_access (the test includes ir3_pipeline.cpp itself)
+        raw_guard_bin = os.path.join(tmp, "test_raw_guard")
+        raw_guard_objs = [lib_objs[f] for f in lib_srcs if f != "ir3_pipeline.cpp"]
+        subprocess.check_call(mesa_cxxflags + [os.path.join(AIR_DIR, "tests", "test_raw_guard.cpp")] + raw_guard_objs + mesa_libs + ["-o", raw_guard_bin])
+        subprocess.check_call([raw_guard_bin])
+
+        # 7. Targeted Pass B1+B2 (v6) synthetic AIR IR unit tests (ASan/UBSan + nir_validate + live IR3)
         v6_unit_bin = os.path.join(tmp, "test_air_v6_unit")
         subprocess.check_call(mesa_cxxflags + [os.path.join(AIR_DIR, "tests", "test_air_v6_unit.cpp")] + cache_objs + mesa_libs + ["-o", v6_unit_bin])
         subprocess.check_call([v6_unit_bin])
