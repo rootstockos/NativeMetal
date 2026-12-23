@@ -3,7 +3,7 @@
 // streams of both are read as the GPU reads them, and at every draw all registers, constants, descriptors and draw states must be the same. Where two
 // addresses differ, what lies there counts. The mock GPU says that every draw took as long as the test wants. Counted pixels are counted along: every
 // draw has a number of its own, and the visibility buffer must hold the same at the end.
-// Arguments: ROUNDS SEED for the random passes.
+// Arguments: ROUNDS SEED for the random passes. Under the name backboardd nothing may be cut.
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 #include <algorithm>
@@ -484,9 +484,10 @@ int main(int argc, char **argv) {
     @autoreleasepool {
         setvbuf(stdout, nullptr, _IOLBF, 0);
         setenv("NATIVE_METAL_PREFER_SYSMEM_1X", "1", 1);  // as on iOS; what is drawn in tiles the phone never cuts, and the mock GPU does not know
-        const char *mode = getenv("NATIVE_METAL_CUT_PASSES");
+        const char *mode = getenv("NATIVE_METAL_CUT_PASSES") ?: getenv("NATIVE_METAL_CUT_PASSES_DEFAULT");
         sMode = mode ? atoi(mode) : 1;  // on by default
         if (sMode >= 1000) sMode = 1;
+        if (!strcmp(getprogname(), "backboardd")) sMode = 0;  // the compositor cuts nothing, whatever the variable says
         printf("NATIVE_METAL_CUT_PASSES=%s\n", mode ?: "");
         dev = nm_v2_create_host_test_device();
         queue = [dev newCommandQueue];

@@ -25,6 +25,7 @@ from __future__ import annotations
 import argparse
 import concurrent.futures
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -221,6 +222,12 @@ def main() -> int:
             if name == "nmv2_cut_test":
                 for mode in ("0", "2"):  # off, and only measured; without the variable they are cut
                     run(["env", f"NATIVE_METAL_CUT_PASSES={mode}", str(bin_path)])
+                compositor = td_path / "cut" / "backboardd"  # which cuts nothing, with and without the variable
+                compositor.parent.mkdir()
+                shutil.copy2(bin_path, compositor)
+                run([str(compositor), "20"])
+                run(["env", "NATIVE_METAL_CUT_PASSES=1", str(compositor), "20"])
+                run(["env", "NATIVE_METAL_CUT_PASSES_DEFAULT=0", str(bin_path), "20"])
             run([str(bin_path)])
     return 0
 
