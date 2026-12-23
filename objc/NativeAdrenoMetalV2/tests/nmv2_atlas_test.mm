@@ -64,6 +64,7 @@ static uint32_t formatBytes(uint32_t f) {
         case 0x15: case 0x16: case 0x17: case 0x18: case 0x19: return 2;                      // 16
         case 0x30: case 0x31: case 0x32: case 0x33: case 0x34: return 4;                      // 8 8 8 8
         case 0x4a: case 0x4b: case 0x4c: return 4;                                            // 32
+        case 0x67: case 0x68: case 0x69: return 8;                                            // 32 32
         case 0x82: case 0x83: case 0x84: return 16;                                           // 32 32 32 32
         default: return 0;
     }
@@ -288,6 +289,78 @@ static void round_(uint32_t seed, bool rg, MTLStorageMode mode, const std::strin
                     error ? error.localizedDescription.UTF8String : "no error");
 }
 
+// Blocks of 4x4 pixels: from a buffer, to another texture and back into a buffer, at any block, also from a byte that is not aligned, and sizes that do
+// not fill their last blocks.
+static void blocks(uint32_t seed, MTLPixelFormat format, NSUInteger bytes, MTLStorageMode mode, const std::string &name) {
+    std::mt19937 rnd(seed);
+    const auto r = [&](NSUInteger a, NSUInteger b) { return a + rnd() % (b - a + 1); };
+    sMemory.clear(); sOwn.clear(); sWrong.clear(); sPaths.clear();
+    const NSUInteger w = 256, h = 128, bw = w / 4, bh = h / 4;
+    id<MTLTexture> t[2];
+    std::vector<uint8_t> want[2];
+    for (int k = 0; k < 2; ++k) {
+        MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:format width:w height:h mipmapped:NO];
+        d.storageMode = mode;
+        t[k] = [dev newTextureWithDescriptor:d];
+        [sKeep addObject:t[k]];
+        own(t[k]);
+        want[k].assign(bw * bh * bytes, 0);
+    }
+    using List = NSUInteger[];
+    struct Read { id<MTLBuffer> b; NSUInteger first, pitch, row, rows; std::vector<uint8_t> want; };
+    std::vector<Read> reads;
+    NSMutableArray *keep = [NSMutableArray array];
+    NSError *error = nil;
+    for (int round = 0; round < 12; ++round) {
+        id<MTLCommandBuffer> cb = [queue commandBuffer];
+        id<MTLBlitCommandEncoder> e = [cb blitCommandEncoder];
+        for (NSUInteger n = r(1, 6); n; --n) {
+            const NSUInteger cx = r(1, 20), cy = r(1, 12), x = r(0, bw - cx), y = r(0, bh - cy), tx = r(0, bw - cx), ty = r(0, bh - cy), row = cx * bytes;
+            const MTLSize size = MTLSizeMake(cx * 4 - r(0, 3), cy * 4 - r(0, 3), 1);
+            const NSUInteger pitch = r(0, 1) ? row : (row + 63) & ~63ul, first = List{0, 1, bytes, 64}[r(0, 3)];
+            id<MTLBuffer> b = [dev newBufferWithLength:first + pitch * cy options:MTLResourceStorageModeShared];
+            own(b);
+            [keep addObject:b];
+            uint8_t *c = (uint8_t *)b.contents;
+            for (NSUInteger i = 0; i < b.length; ++i) c[i] = (uint8_t)(1 + rnd() % 255);
+            [e copyFromBuffer:b sourceOffset:first sourceBytesPerRow:pitch sourceBytesPerImage:pitch * cy sourceSize:size
+                    toTexture:t[0] destinationSlice:0 destinationLevel:0 destinationOrigin:MTLOriginMake(x * 4, y * 4, 0)];
+            [e copyFromTexture:t[0] sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(x * 4, y * 4, 0) sourceSize:size
+                     toTexture:t[1] destinationSlice:0 destinationLevel:0 destinationOrigin:MTLOriginMake(tx * 4, ty * 4, 0)];
+            Read d = {nil, List{0, 1, bytes}[r(0, 2)], pitch, row, cy, {}};
+            d.b = [dev newBufferWithLength:d.first + pitch * cy options:MTLResourceStorageModeShared];
+            own(d.b);
+            [e copyFromTexture:t[1] sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(tx * 4, ty * 4, 0) sourceSize:size
+                      toBuffer:d.b destinationOffset:d.first destinationBytesPerRow:pitch destinationBytesPerImage:pitch * cy];
+            for (NSUInteger l = 0; l < cy; ++l) {
+                const uint8_t *from = c + first + l * pitch;
+                memcpy(&want[0][((y + l) * bw + x) * bytes], from, row);
+                memcpy(&want[1][((ty + l) * bw + tx) * bytes], from, row);
+                d.want.insert(d.want.end(), from, from + row);
+            }
+            reads.push_back(d);
+        }
+        [e endEncoding];
+        [cb commit];
+        [cb waitUntilCompleted];
+        if (cb.error && !error) error = cb.error;
+    }
+    size_t bad[3] = {};
+    for (const Read &d : reads) for (NSUInteger l = 0; l < d.rows; ++l) bad[2] += memcmp((uint8_t *)d.b.contents + d.first + l * d.pitch, &d.want[l * d.row], d.row) != 0;
+    for (int k = 0; k < 2; ++k) {
+        void *cpu;
+        uint64_t size;
+        const uint8_t *have = sMemory[nm_v2_host_test_memory(t[k], &cpu, &size)].at;
+        for (NSUInteger i = 0; i < bw * bh; ++i) bad[k] += memcmp(have + i * bytes, &want[k][i * bytes], bytes) != 0;
+    }
+    std::string paths;
+    for (const auto &[k, n] : sPaths) paths += (paths.empty() ? "" : ", ") + k + " x" + std::to_string(n);
+    const bool ok = !bad[0] && !bad[1] && !bad[2] && sWrong.empty() && !error && !reads.empty();
+    check(name + ", " + std::to_string(reads.size()) + " copies of each kind (" + paths + ")", ok);
+    if (!ok) printf("  %zu blocks written wrong, %zu copied wrong, %zu rows read wrong\n  GPU: %s\n  command buffer: %s\n", bad[0], bad[1], bad[2], sWrong.c_str(),
+                    error ? error.localizedDescription.UTF8String : "no error");
+}
+
 static void refused(void) {
     sMemory.clear(); sOwn.clear(); sWrong.clear();
     MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm width:64 height:64 mipmapped:NO];
@@ -335,6 +408,13 @@ int main(int argc, char **argv) {
         for (int i = 0; i < rounds; ++i) for (int k = 0; k < 4; ++k) @autoreleasepool {
             round_(seed + (uint32_t)i, k & 1, k & 2 ? MTLStorageModeShared : MTLStorageModePrivate,
                    std::string(k & 1 ? "letters" : "icons") + (k & 2 ? ", Shared" : ", Private") + ", round " + std::to_string(i));
+        }
+    }
+    @autoreleasepool {
+        for (int i = 0; i < rounds; ++i) for (MTLStorageMode mode : {MTLStorageModeShared, MTLStorageModePrivate}) {
+            const std::string end = std::string(mode == MTLStorageModeShared ? ", Shared" : ", Private") + ", round " + std::to_string(i);
+            blocks(seed + (uint32_t)i, MTLPixelFormatBC1_RGBA, 8, mode, "BC1" + end);
+            blocks(seed + (uint32_t)i, MTLPixelFormatBC7_RGBAUnorm, 16, mode, "BC7" + end);
         }
     }
     printf("%d failed\n", sFailed);
