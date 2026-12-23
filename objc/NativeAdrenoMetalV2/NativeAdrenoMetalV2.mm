@@ -34753,7 +34753,8 @@ static BOOL nm_v2_blit_level_geometry(NMV2Texture *t, NSUInteger level, NSUInteg
 
     // v229: Pure GPU copyFromBuffer:toTexture: for unaligned linear textures (when !d->_iosurfaceShadowRoot)
     // using 1-byte GPU A2D nm_v2_batch_blit_copy_buffer per row — zero batch split or CPU drain!
-    if (d->_layout == NM_LAYOUT_LINEAR && !d->_iosurfaceShadowRoot &&
+    // Not into a surface the GPU may only read (a texture with ShaderRead alone): the CPU copies, as below and as from a texture.
+    if (d->_layout == NM_LAYOUT_LINEAR && !d->_iosurfaceShadowRoot && !d->_gpuReadOnly &&
         (copyBy * (uint64_t)sourceSize.depth <= 512ULL || (effBpr == (uint64_t)texPitch && rowBytes == (uint64_t)texPitch))) {
         const uint64_t lastDstOff =
             mipOff +

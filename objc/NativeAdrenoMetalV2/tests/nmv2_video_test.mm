@@ -199,6 +199,39 @@ static void rest(void) {
     id<MTLTexture> ts = on(app.dev, s, kFormat[2]);
     @autoreleasepool {
         id<MTLTexture> ta = on(app.dev, a);
+        for (bool fromTexture : {false, true}) {   // a frame copied into textures of the planes that say ShaderRead alone, and shown in the same command buffer
+            const Video b = film(64, 32, kKinds[0], 1, "B");
+            id<MTLCommandBuffer> cb = [app.queue commandBuffer];
+            id<MTLBlitCommandEncoder> c = [cb blitCommandEncoder];
+            for (NSUInteger p = 0; p < 2; ++p) {
+                const NSUInteger w = p ? b.cw : b.w, h = p ? b.ch : b.h, row = 1024;
+                id<MTLBuffer> up = [app.dev newBufferWithLength:row * h options:MTLResourceStorageModeShared];
+                for (NSUInteger y = 0; y < h; ++y) memcpy((uint8_t *)up.contents + y * row, b.plane(p) + y * b.row(p), b.bytes(p));
+                id<MTLTexture> to = bare(app.dev, a, p ? MTLPixelFormatRG8Unorm : MTLPixelFormatR8Unorm, p);
+                if (fromTexture) {
+                    MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:to.pixelFormat width:w height:h mipmapped:NO];
+                    d.storageMode = MTLStorageModeShared;
+                    id<MTLTexture> t = [up newTextureWithDescriptor:d offset:0 bytesPerRow:row];
+                    [c copyFromTexture:t sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0) sourceSize:MTLSizeMake(w, h, 1) toTexture:to destinationSlice:0
+                          destinationLevel:0 destinationOrigin:MTLOriginMake(0, 0, 0)];
+                } else [c copyFromBuffer:up sourceOffset:0 sourceBytesPerRow:row sourceBytesPerImage:row * h sourceSize:MTLSizeMake(w, h, 1) toTexture:to destinationSlice:0
+                                 destinationLevel:0 destinationOrigin:MTLOriginMake(0, 0, 0)];
+            }
+            [c endEncoding];
+            id<MTLRenderCommandEncoder> e = app.pass(cb, ts, MTLLoadActionClear);
+            app.sample(e, ta, ts, all);
+            [e endEncoding];
+            [cb commit];
+            [cb waitUntilCompleted];
+            const std::string what = fromTexture ? "a frame copied from textures into planes the GPU may only read" : "a frame copied from a buffer into planes the GPU may only read";
+            check(what + " is taken", cb.status == MTLCommandBufferStatusCompleted, cb.error.description.UTF8String ?: "");
+            bool same = true;
+            for (size_t p = 0; p < 2; ++p) for (uint32_t y = 0; y < (p ? b.ch : b.h); ++y) same &= !memcmp(a.plane(p) + y * a.row(p), b.plane(p) + y * b.row(p), b.bytes(p));
+            check(what + " arrives", same);
+            check(what + " is shown", pixels(s, want(b), all).empty(), pixels(s, want(b), all));
+            log();
+            CFRelease(b.s);
+        }
         {   // the planes themselves stay what they are
             const uint32_t n = pictures();
             id<MTLTexture> y = bare(app.dev, a, MTLPixelFormatR8Unorm, 0), c = bare(app.dev, a, MTLPixelFormatRG8Unorm, 1);
