@@ -9,6 +9,7 @@
 #include "../NMV2Video.h"
 
 extern "C" id<MTLComputePipelineState> nm_v2_host_test_video_pipeline;
+extern "C" uint32_t nm_v2_host_test_video_fail;
 extern "C" void nm_v2_host_test_video(uint32_t *pictures, uint64_t *bytes);
 
 struct Kind { uint32_t code, format; bool full, half; };
@@ -235,18 +236,123 @@ static void rest(void) {
             for (size_t i = 0; i < turned.size(); i += 4) { const uint8_t r = turned[i], g = turned[i + 1], b = turned[i + 2]; turned[i] = b; turned[i + 1] = r; turned[i + 2] = g; }
             expect("a view with other channels", log(), "rgb A, clear, draw A, pack S", pixels(s, turned, all));
         }
-        {   // what cannot be done is an error, not a wrong picture
-            id<MTLBuffer> out = [app.dev newBufferWithLength:64 * 32 * 4 options:MTLResourceStorageModeShared];
+        // What cannot be done does not cost the frame: the command buffer ends well, and everything else in it is there.
+        for (uint32_t why : {1u, 2u}) for (bool turned : {false, true}) {
+            const std::string what = why == 1 ? "no memory for a picture" : "the shader is not recorded";
+            id<MTLTexture> from = turned ? [ta newTextureViewWithPixelFormat:(MTLPixelFormat)500 textureType:MTLTextureType2D levels:NSMakeRange(0, 1) slices:NSMakeRange(0, 1)
+                swizzle:MTLTextureSwizzleChannelsMake(MTLTextureSwizzleZero, MTLTextureSwizzleBlue, MTLTextureSwizzleOne, MTLTextureSwizzleOne)] : ta;
+            nm_v2_host_test_video_fail = why;
+            const MTLScissorRect top = {0, 0, 64, 16};
             id<MTLCommandBuffer> cb = [app.queue commandBuffer];
-            id<MTLBlitCommandEncoder> e = [cb blitCommandEncoder];
-            [e copyFromTexture:ta sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0) sourceSize:MTLSizeMake(64, 32, 1) toBuffer:out destinationOffset:0
-                destinationBytesPerRow:256 destinationBytesPerImage:256 * 32];
+            id<MTLRenderCommandEncoder> e = app.pass(cb, ts, MTLLoadActionClear);
+            app.fill(e, ts, all, 1);
+            app.sample(e, from, ts, top);
+            app.sample(e, from, ts, top);
+            [e endEncoding];
+            nm_v2_host_test_video_fail = 0;
+            if (why == 2) {   // half of the work is there in this test; the real one stops in between
+                [cb commit];
+                [cb waitUntilCompleted];
+                check(what + ": the command buffer goes on", cb.status == MTLCommandBufferStatusCompleted, cb.error.description.UTF8String ?: "");
+            } else run(cb);
+            std::vector<uint8_t> grey(64 * 32 * 4, 255);
+            for (size_t i = 0; i < 64 * 16; ++i) for (int k = 0; k < 3; ++k) {
+                const uint8_t y = a.plane(0)[i / 64 * a.row(0) + i % 64];
+                grey[i * 4 + (size_t)k] = !turned || k == 1 ? y : k ? 255 : 0;
+            }
+            for (uint32_t y = 16; y < 32; ++y) for (uint32_t x = 0; x < 64; ++x) if (!(s.get(x, y) == s.get(0, 16))) { check(what + ": the rest of the pass", false); y = 32; break; }
+            const std::string l = log(), end = "clear, draw, draw A, draw A, pack S";
+            expect(what + (turned ? ", other channels" : "") + ": grey", l.size() > end.size() ? l.substr(l.size() - end.size()) : l, end, pixels(s, grey, top));
+        }
+        {   // and the next command buffer is right again
+            id<MTLCommandBuffer> cb = [app.queue commandBuffer];
+            id<MTLRenderCommandEncoder> e = app.pass(cb, ts, MTLLoadActionClear);
+            app.sample(e, ta, ts, all);
+            [e endEncoding];
+            run(cb);
+            expect("after that", log(), "rgb A, clear, draw A, pack S", pixels(s, want(a), all));
+        }
+        const auto still = [&](const char *what, void (^record)(id<MTLCommandBuffer>)) {   // the work of `record` and a normal picture in one command buffer
+            id<MTLCommandBuffer> cb = [app.queue commandBuffer];
+            record(cb);
+            id<MTLRenderCommandEncoder> e = app.pass(cb, ts, MTLLoadActionClear);
+            app.sample(e, ta, ts, all);
             [e endEncoding];
             [cb commit];
             [cb waitUntilCompleted];
-            check("a copy out of a video texture is refused", cb.status == MTLCommandBufferStatusError);
             log();
+            check(what, cb.status == MTLCommandBufferStatusCompleted && !cb.error, cb.error.description.UTF8String ?: "");
+        };
+        id<MTLBuffer> memory = [app.dev newBufferWithLength:64 * 32 * 4 options:MTLResourceStorageModeShared];
+        const MTLOrigin zero = MTLOriginMake(0, 0, 0);
+        nm_v2_host_test_set_gpu(nullptr);
+        still("a copy into a buffer", ^(id<MTLCommandBuffer> cb) {
+            id<MTLBlitCommandEncoder> e = [cb blitCommandEncoder];
+            [e copyFromTexture:ta sourceSlice:0 sourceLevel:0 sourceOrigin:zero sourceSize:MTLSizeMake(64, 32, 1) toBuffer:memory destinationOffset:0
+                destinationBytesPerRow:256 destinationBytesPerImage:256 * 32];
+            [e endEncoding];
+        });
+        still("a copy from a buffer", ^(id<MTLCommandBuffer> cb) {
+            id<MTLBlitCommandEncoder> e = [cb blitCommandEncoder];
+            [e copyFromBuffer:memory sourceOffset:0 sourceBytesPerRow:256 sourceBytesPerImage:256 * 32 sourceSize:MTLSizeMake(64, 32, 1) toTexture:ta destinationSlice:0
+                destinationLevel:0 destinationOrigin:zero];
+            [e endEncoding];
+        });
+        still("a copy into a texture of another format", ^(id<MTLCommandBuffer> cb) {
+            id<MTLBlitCommandEncoder> e = [cb blitCommandEncoder];
+            [e copyFromTexture:ta sourceSlice:0 sourceLevel:0 sourceOrigin:zero sourceSize:MTLSizeMake(64, 32, 1) toTexture:ts destinationSlice:0 destinationLevel:0
+                destinationOrigin:zero];
+            [e endEncoding];
+        });
+        for (bool resolve : {false, true}) still(resolve ? "a pass that resolves into a video texture" : "a pass that draws into a video texture", ^(id<MTLCommandBuffer> cb) {
+            MTLRenderPassDescriptor *d = [MTLRenderPassDescriptor renderPassDescriptor];
+            d.colorAttachments[0].texture = ta;
+            if (resolve) {
+                MTLTextureDescriptor *t = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm width:64 height:32 mipmapped:NO];
+                t.textureType = MTLTextureType2DMultisample;
+                t.sampleCount = 4;
+                t.storageMode = MTLStorageModePrivate;
+                t.usage = MTLTextureUsageRenderTarget;
+                d.colorAttachments[0].texture = [app.dev newTextureWithDescriptor:t];
+                d.colorAttachments[0].resolveTexture = ta;
+            }
+            d.colorAttachments[0].loadAction = MTLLoadActionClear;
+            d.colorAttachments[0].storeAction = resolve ? MTLStoreActionMultisampleResolve : MTLStoreActionStore;
+            id<MTLRenderCommandEncoder> e = [cb renderCommandEncoderWithDescriptor:d];
+            check("there is an encoder", e != nil);
+            [e endEncoding];
+        });
+        {   // a copy of a whole frame, and of a part of it; the driver does it without the GPU here
+            const Video b = film(64, 32, kKinds[0], 1, "B"), odd = film(97, 63, kKinds[0], 1, "C"), to = film(97, 63, kKinds[0], 1, "D");
+            id<MTLTexture> tb = on(app.dev, b), tc = on(app.dev, odd), td = on(app.dev, to);
+            struct Part { id<MTLTexture> from, to; const Video *a, *b; MTLOrigin o, t; MTLSize n; };
+            const Part parts[] = {{ta, tb, &a, &b, zero, zero, {64, 32, 1}}, {tc, td, &odd, &to, zero, zero, {97, 63, 1}},
+                                  {tc, td, &odd, &to, {32, 16, 0}, {64, 32, 0}, {33, 31, 1}}, {ta, td, &a, &to, {2, 4, 0}, {10, 20, 0}, {30, 16, 1}}};
+            for (const Part &p : parts) {
+                p.a->show(sSeed++);
+                p.b->show(sSeed++);
+                std::vector<uint8_t> have[2];
+                for (size_t k = 0; k < 2; ++k) {
+                    const size_t rows = k ? p.b->ch : p.b->h, half = k ? 2 : 1, w = k ? p.b->cw : p.b->w, bytes = k ? 2 : 1;
+                    have[k].assign(p.b->plane(k), p.b->plane(k) + p.b->row(k) * rows);
+                    for (size_t y = 0; y < (p.n.height + half - 1) / half && p.t.y / half + y < rows; ++y) for (size_t x = 0; x < (p.n.width + half - 1) / half && p.t.x / half + x < w; ++x)
+                        memcpy(&have[k][(p.t.y / half + y) * p.b->row(k) + (p.t.x / half + x) * bytes],
+                               p.a->plane(k) + (p.o.y / half + y) * p.a->row(k) + (p.o.x / half + x) * bytes, bytes);
+                }
+                id<MTLCommandBuffer> cb = [app.queue commandBuffer];
+                id<MTLBlitCommandEncoder> e = [cb blitCommandEncoder];
+                [e copyFromTexture:p.from sourceSlice:0 sourceLevel:0 sourceOrigin:p.o sourceSize:p.n toTexture:p.to destinationSlice:0 destinationLevel:0 destinationOrigin:p.t];
+                [e endEncoding];
+                run(cb);
+                log();
+                std::string bad;
+                for (size_t k = 0; k < 2; ++k) if (memcmp(have[k].data(), p.b->plane(k), have[k].size())) bad += k ? "colors " : "Y ";
+                check("a copy of " + std::to_string(p.n.width) + "x" + std::to_string(p.n.height) + " between video textures", bad.empty(), bad + "wrong");
+            }
+            for (const Video *v : {&b, &odd, &to}) CFRelease(v->s);
         }
+        nm_v2_host_test_set_gpu(gpu);
+        log();
         {   // several command buffers that nobody has waited for, each with its own picture
             sPictures.clear();
             NSMutableArray *open = [NSMutableArray array];

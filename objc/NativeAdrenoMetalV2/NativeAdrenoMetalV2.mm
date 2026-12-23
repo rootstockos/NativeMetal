@@ -14383,6 +14383,7 @@ static inline NMV2VideoStore *nm_v2_video_of(__unsafe_unretained NMV2Texture *te
     return nil;
 }
 static NMV2Texture *nm_v2_video_own(NMV2VideoStore *store);
+static void nm_v2_video_without(NMV2VideoStore *store, const char *what);
 static NMV2Texture *nm_v2_video_texture(NMV2VideoStore *store, MTLTextureDescriptor *desc, IOSurfaceRef surface);
 
 static inline NMV2SamplerState *nm_v2_as_sampler(__unsafe_unretained id obj) {
@@ -16518,8 +16519,8 @@ static void nm_v2_buffer_register_child_view(NMV2Buffer *buf, uint64_t viewTok) 
 }
 - (MTLResourceID)gpuResourceID {
     if (NMV2VideoStore *video = nm_v2_video_of(self)) {
-        NMV2Texture *own = nm_v2_video_own(video);
-        return own ? [own gpuResourceID] : MTLResourceID{0};
+        if (NMV2Texture *own = nm_v2_video_own(video)) return [own gpuResourceID];
+        nm_v2_video_without(video, "no memory for the picture of an argument buffer");  // it gets the plane with Y
     }
     if (__builtin_expect(nm_v2_xr_of(self) != nil, 0)) gNmXrStats.handles.fetch_add(1u, std::memory_order_relaxed);  // needs useResource: to be up to date
     uint32_t slot = __atomic_load_n(&_tier2TexSlot, __ATOMIC_ACQUIRE);
@@ -26410,7 +26411,7 @@ static NMV2VideoLease *nm_v2_create_video_lease(NSArray *objects) NS_RETURNS_RET
 }
 
 static struct {
-    std::atomic<uint32_t> made, refused, converted, pictures, handles;
+    std::atomic<uint32_t> made, refused, converted, pictures, handles, without;
     std::atomic<uint64_t> pixels, bytes;
 } gNmVideoStats;
 static void nm_v2_video_log(void) {
@@ -26420,14 +26421,20 @@ static void nm_v2_video_log(void) {
     if (now - at < 5000000000ULL || !sLoggedAt.compare_exchange_strong(at, now)) return;
     auto &st = gNmVideoStats;
     char row[128];
-    // Textures made so far; conversions since the last line; pictures that exist, and their memory.
-    snprintf(row, sizeof row, "video tex%u no%u rgb%u/%uMp pic%u/%uMB h%u", st.made.load(), st.refused.load(), st.converted.exchange(0u),
-             (unsigned)(st.pixels.exchange(0u) / 1000000u), st.pictures.load(), (unsigned)(st.bytes.load() >> 20), st.handles.load());
+    // Textures made so far; conversions since the last line; pictures that exist, and their memory; what had to do without its picture.
+    snprintf(row, sizeof row, "video tex%u no%u rgb%u/%uMp pic%u/%uMB h%u without%u", st.made.load(), st.refused.load(), st.converted.exchange(0u),
+             (unsigned)(st.pixels.exchange(0u) / 1000000u), st.pictures.load(), (unsigned)(st.bytes.load() >> 20), st.handles.load(), st.without.load());
     os_log(nm_v2_os_log(), "nmv2 %{public}s", row);
     nm_v2_table_row(row);
 }
+// A video that cannot be shown right is no reason to lose the frame it is a part of: the command buffer goes on, and this line tells why.
+static void nm_v2_video_without(NMV2VideoStore *store, const char *what) {
+    gNmVideoStats.without.fetch_add(1u, std::memory_order_relaxed);
+    nm_v2_oslog_err("video %ux%u: %s", store ? store->_width : 0u, store ? store->_height : 0u, what);
+}
 #if NM_V2_HOST_TEST
 extern "C" { id<MTLComputePipelineState> nm_v2_host_test_video_pipeline = nil; }
+extern "C" { uint32_t nm_v2_host_test_video_fail = 0u; }  // 1: no memory for a picture, 2: the shader cannot be recorded
 extern "C" void nm_v2_host_test_video(uint32_t *pictures, uint64_t *bytes) { *pictures = gNmVideoStats.pictures.load(); *bytes = gNmVideoStats.bytes.load(); }
 #endif
 // nil: the shader does not compile, and the textures are what they were before.
@@ -26488,6 +26495,9 @@ static void nm_v2_video_count(NMV2Texture *picture, bool more) {
 }
 @end
 static NMV2Texture *nm_v2_video_new_picture(id<MTLDevice> device, NMV2VideoStore *store) {
+#if NM_V2_HOST_TEST
+    if (nm_v2_host_test_video_fail & 1u) return nil;
+#endif
     MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:store->_format width:store->_width height:store->_height mipmapped:NO];
     d.storageMode = MTLStorageModePrivate;
     d.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
@@ -30486,23 +30496,28 @@ static NSArray<id<MTLComputePipelineState>> *nm_v2_xr_pipelines(id<MTLDevice> de
     return store ? [self _xrStore:store which:which as:use all:all] : NO;
 }
 // The RGB picture that stands for a video texture in this command buffer, nil for any other texture. While a pass is open, the shader goes before that
-// pass. `made`: it was recorded just now, and a compute encoder that is open has to bind its state again.
+// pass. `made`: something was recorded just now, and a compute encoder that is open has to bind its state again.
+// If there is no picture, a shader gets the plane with Y as a grey one, and an argument buffer keeps what it has.
 - (NMV2Texture *)_videoPicture:(NMV2Texture *)tex own:(BOOL)own made:(BOOL *)made {
     NMV2VideoStore *store = nm_v2_video_of(tex);
     if (!store || !_batch) return nil;
     NMV2Texture *picture = nil;
-    for (const NMV2VideoUse &u : _videoUses) if (u.store == store && u.own == (bool)own) picture = u.picture;
-    if (!picture) {
+    bool known = false;
+    for (const NMV2VideoUse &u : _videoUses) if (u.store == store && u.own == (bool)own) { picture = u.picture; known = true; }
+    if (!known) {
         NMV2PictureLease *lease = nil;
         if (own) picture = nm_v2_video_own(store);
         else if ((lease = nm_v2_video_lease(_device, store))) picture = lease->_picture;
         id<MTLComputePipelineState> pipeline = picture ? nm_v2_video_pipeline(_device) : nil;
         const BOOL aside = _inRenderPass;
-        int32_t rc = pipeline ? (aside ? nm_v2_batch_aside(_batch, 0u) : NM_V2_OK) : NM_V2_ERR_BACKEND;
-        if (rc == NM_V2_OK) {
+        const char *why = !picture ? "no memory for the picture" : !pipeline ? "no shader" : nullptr;
+        if (!why && aside && nm_v2_batch_aside(_batch, 0u) != NM_V2_OK) why = "no place before the pass";
+        if (!why) {
+            NSError *before = nil;
             NMV2_LOCK(self) {  // until the GPU is done
                 [_retainedObjects addObject:store];
                 if (lease) [_retainedObjects addObject:lease];
+                before = _error;
             }
             _inRenderPass = NO;
             NMV2ComputeCommandEncoder *e = [[NMV2ComputeCommandEncoder alloc] init];
@@ -30516,21 +30531,59 @@ static NSArray<id<MTLComputePipelineState>> *nm_v2_xr_pipelines(id<MTLDevice> de
             [e setBytes:&store->_numbers length:sizeof store->_numbers atIndex:0];
             [e dispatchThreads:MTLSizeMake(store->_width, store->_height, 1) threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
             _inRenderPass = aside;
-            if (aside) rc = nm_v2_batch_aside(_batch, 1u);
+            const int32_t rc = aside ? nm_v2_batch_aside(_batch, 1u) : NM_V2_OK;
+            NMV2_LOCK(self) {
+#if NM_V2_HOST_TEST
+                if (nm_v2_host_test_video_fail & 2u) _error = nm_make_error(NM_V2_ERR_BACKEND, @"test");
+#endif
+                if (_error != before) {
+                    _error = before;
+                    why = "the shader could not be recorded";
+                }
+                if (rc != NM_V2_OK && !_error) _error = nm_make_error(rc, @"the pass around a video picture could not go on");  // no way back into the pass
+            }
+            if (made) *made = YES;
         }
-        if (rc != NM_V2_OK) {
-            NMV2_LOCK(self) { if (!_error) _error = nm_make_error(rc, @"a video picture could not be converted"); }
-            return nil;
+        if (why) {
+            nm_v2_video_without(store, why);
+            picture = nil;
+        } else {
+            gNmVideoStats.converted.fetch_add(1u, std::memory_order_relaxed);
+            gNmVideoStats.pixels.fetch_add((uint64_t)store->_width * store->_height, std::memory_order_relaxed);
         }
-        _videoUses.push_back(NMV2VideoUse{store, picture, (bool)own});
-        if (made) *made = YES;
-        gNmVideoStats.converted.fetch_add(1u, std::memory_order_relaxed);
-        gNmVideoStats.pixels.fetch_add((uint64_t)store->_width * store->_height, std::memory_order_relaxed);
+        _videoUses.push_back(NMV2VideoUse{store, picture, (bool)own});  // without a picture too, so that it is tried once for a command buffer
         nm_v2_video_log();
     }
-    if (own || !memcmp(tex->_swizzle, picture->_swizzle, sizeof tex->_swizzle)) return picture;
+    if (own) return picture;
+    MTLTextureSwizzleChannels swizzle = tex->_desc.swizzle;
+    if (!picture) {
+        const auto grey = [](MTLTextureSwizzle c) {
+            return c == MTLTextureSwizzleAlpha ? MTLTextureSwizzleOne : c == MTLTextureSwizzleZero || c == MTLTextureSwizzleOne ? c : MTLTextureSwizzleRed;
+        };
+        picture = store->_planes[0];
+        swizzle = MTLTextureSwizzleChannelsMake(grey(swizzle.red), grey(swizzle.green), grey(swizzle.blue), grey(swizzle.alpha));
+    } else if (!memcmp(tex->_swizzle, picture->_swizzle, sizeof tex->_swizzle)) return picture;
     return (NMV2Texture *)[picture newTextureViewWithPixelFormat:picture->_desc.pixelFormat textureType:MTLTextureType2D levels:NSMakeRange(0, 1)
-                                                          slices:NSMakeRange(0, 1) swizzle:tex->_desc.swizzle];
+                                                          slices:NSMakeRange(0, 1) swizzle:swizzle];
+}
+// A pass cannot draw into a video surface: there is no way from RGB to the planes. It draws into a picture that nobody sees, and the surface stays as it is.
+- (MTLRenderPassDescriptor *)_videoTargetsOf:(MTLRenderPassDescriptor *)desc {
+    MTLRenderPassDescriptor *other = [desc copy];
+    for (NSUInteger i = 0; i < 8u; ++i) {
+        MTLRenderPassColorAttachmentDescriptor *att = other.colorAttachments[i];
+        for (int resolve = 0; resolve < 2; ++resolve) {
+            NMV2VideoStore *store = nm_v2_video_of(nm_v2_as_texture(resolve ? att.resolveTexture : att.texture));
+            if (!store) continue;
+            nm_v2_video_without(store, "a pass wants to draw into it");
+            MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:store->_format width:store->_width height:store->_height mipmapped:NO];
+            d.storageMode = MTLStorageModePrivate;
+            d.usage = MTLTextureUsageRenderTarget;
+            id<MTLTexture> t = [_device newTextureWithDescriptor:d];
+            if (resolve) att.resolveTexture = t;
+            else att.texture = t;
+        }
+    }
+    return other;
 }
 // From here on somebody else may read the bits, or write them.
 - (void)_xrPackAll {
@@ -31618,9 +31671,9 @@ static void nm_v2_copy_promoted_linear_to_ubwc(NMV2CommandBuffer *cb,
         }
         NMV2Texture *tex = (NMV2Texture *)texObj;
         nm_v2_tex_ensure_pod(tex);
-        if (__builtin_expect(nm_v2_video_of(tex) != nil, 0)) {
-            NMV2_LOCK(self) { _refused = nm_make_error(NM_V2_ERR_UNSUPPORTED, @"a pass cannot draw into a video texture"); }
-        }
+        if (__builtin_expect(gNmVideoLive.load(std::memory_order_relaxed), 0) &&
+            (nm_v2_video_of(tex) || nm_v2_video_of(nm_v2_as_texture(att.resolveTexture))))
+            return [self renderCommandEncoderWithDescriptor:[self _videoTargetsOf:desc]];
         if (__builtin_expect(gNmXrLive.load(std::memory_order_relaxed), 0)) {
             const BOOL whole = (!explicitWidth || rtW >= texObj.width) && (!explicitHeight || rtH >= texObj.height);
             [self _xrUse:tex as:kNMV2XrDraw all:whole && att.loadAction != MTLLoadActionLoad];
@@ -33035,12 +33088,33 @@ static id<MTLTexture> nm_v2_resolve_blit_plane_texture(id<MTLTexture> tex, MTLBl
     }
     return tex;
 }
+// Between two video textures of one format, plane by plane. NO: this is none.
+- (BOOL)_videoCopy:(NMV2Texture *)s from:(MTLOrigin)from size:(MTLSize)size to:(NMV2Texture *)d at:(MTLOrigin)at {
+    NMV2VideoStore *a = nm_v2_video_of(s), *b = nm_v2_video_of(d);
+    if (!a || !b || s->_desc.pixelFormat != d->_desc.pixelFormat) return NO;
+    for (int p = 0; p < 2; ++p) {
+        NMV2Texture *x = a->_planes[p], *y = b->_planes[p];
+        const auto range = [](NSUInteger &o, NSUInteger &t, NSUInteger &n, NSUInteger sw, NSUInteger dw, bool half) {
+            const NSUInteger end = half ? (o + n + 1u) / 2u : o + n;
+            if (half) { o /= 2u; t /= 2u; }
+            n = std::min(end - o, std::min(sw > o ? sw - o : 0u, dw > t ? dw - t : 0u));
+        };
+        MTLOrigin o = from, t = at;
+        MTLSize n = size;
+        range(o.x, t.x, n.width, x->_desc.width, y->_desc.width, x->_desc.width < a->_width);
+        range(o.y, t.y, n.height, x->_desc.height, y->_desc.height, x->_desc.height < a->_height);
+        [self copyFromTexture:(id<MTLTexture>)x sourceSlice:0 sourceLevel:0 sourceOrigin:o sourceSize:n toTexture:(id<MTLTexture>)y destinationSlice:0
+             destinationLevel:0 destinationOrigin:t];
+    }
+    std::erase_if(_cmdBuf->_videoUses, [&](const NMV2VideoUse &u) { return u.store == b; });
+    return YES;
+}
 // A copy moves bits. YES: go on with `source` and `target`, which are now the textures that hold them. Between two textures of the same kind the half
 // floats are moved. Half floats alone cannot be copied to anything else.
 - (BOOL)_xrSource:(NMV2Texture *__strong *)source target:(NMV2Texture *__strong *)target all:(BOOL)all {
     NMV2Texture *t[2] = {source ? *source : nil, target ? *target : nil};
     if (__builtin_expect(nm_v2_video_of(t[0]) || nm_v2_video_of(t[1]), 0)) {
-        NMV2_LOCK(_cmdBuf) { _cmdBuf->_refused = nm_make_error(NM_V2_ERR_UNSUPPORTED, @"a video texture cannot be copied, only the textures of its planes"); }
+        nm_v2_video_without(nm_v2_video_of(t[0]) ?: nm_v2_video_of(t[1]), "no copy between a video texture and something else");
         return NO;
     }
     NMV2XrStore *store[2] = {nil, nil};
@@ -33449,6 +33523,7 @@ static BOOL nm_v2_blit_level_geometry(NMV2Texture *t, NSUInteger level, NSUInteg
     }
     NMV2Texture *s = nm_v2_twin_readable((NMV2Texture *)sourceTexture);
     NMV2Texture *d = (NMV2Texture *)destinationTexture;
+    if (__builtin_expect(nm_v2_video_of(s) != nil, 0) && [self _videoCopy:s from:sourceOrigin size:sourceSize to:d at:destinationOrigin]) return;
     if (![self _xrSource:&s target:&d all:destinationOrigin.x == 0 && destinationOrigin.y == 0 && sourceSize.width >= d->_desc.width && sourceSize.height >= d->_desc.height]) return;
     sourceTexture = s;
     destinationTexture = d;

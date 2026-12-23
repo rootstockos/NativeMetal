@@ -157,9 +157,9 @@ static Image image(uint64_t descriptor) {
     const uint32_t *d = (const uint32_t *)at(descriptor, 64);
     return {d[0] | (uint64_t)(d[1] & 0x1ffff) << 32, d[2] & 0x7fff, d[2] >> 15 & 0x7fff, d[3] & 0xff, d[6] >> 3 & 0x1fffff, !(d[4] & 3), d[3] >> 10 & 0xfff};
 }
-static const uint32_t kR32 = 0x4b, kRgba16 = 0x63, kHalf = 0x62, kBytes = 0x30;
+static const uint32_t kR8 = 0x03, kR32 = 0x4b, kRgba16 = 0x63, kHalf = 0x62, kBytes = 0x30;
 static std::string name(uint64_t va) { const auto it = sSpace->names.find(va); return it == sSpace->names.end() ? "?" : it->second; }
-static uint32_t size(uint32_t format) { return format == kHalf || format == kRgba16 || (format >= 0x60 && format <= 0x64) ? 8 : 4; }
+static uint32_t size(uint32_t format) { return format == kHalf || format == kRgba16 || (format >= 0x60 && format <= 0x64) ? 8 : format == kR8 ? 1 : format == 0x0f ? 2 : 4; }
 static uint8_t *pixel(const Image &i, uint32_t x, uint32_t y, bool write, int who) {
     const uint64_t va = i.va + (uint64_t)y * i.pitch + (uint64_t)x * size(i.format);
     touch(va, size(i.format), write, who);
@@ -230,11 +230,11 @@ static void draw(std::map<uint32_t, uint32_t> &r, uint32_t vertices) {
     Image from = {};
     if (vertices >= 103) {
         from = image(((r[0xab0a] | (uint64_t)r[0xab0b] << 32) & ~63ull) + 64 * (32 + vertices - 103));
-        if (from.format != kHalf && from.format != kBytes) { wrong("samples format " + std::to_string(from.format)); return; }
+        if (from.format != kHalf && from.format != kBytes && from.format != kR8) { wrong("samples format " + std::to_string(from.format)); return; }
     }
     sLog.push_back("draw" + (from.va ? " " + name(from.va) : std::string()));
     for (uint32_t y = y0; y <= y1; ++y) for (uint32_t x = x0; x <= x1; ++x) {
-        const Color c = !from.va ? sColors[vertices - 3] : from.format == kBytes ? turned(unorm(pixel(from, x, y, false, kShader)), from.channels) : halves(pixel(from, x, y, false, kShader));
+        const Color c = !from.va ? sColors[vertices - 3] : from.format == kBytes ? turned(unorm(pixel(from, x, y, false, kShader)), from.channels) : from.format == kR8 ? turned({{(float)*pixel(from, x, y, false, kShader) / 255, 0, 0, 1}}, from.channels) : halves(pixel(from, x, y, false, kShader));
         uint8_t *t = pixel(to, x, y, true, kPass);
         Color was = halves(t);
         for (int k = 0; k < 4; ++k) if (mask >> k & 1) was.c[k] = c.c[k];
@@ -303,7 +303,7 @@ static void play(const uint32_t *w, uint32_t count, std::map<uint32_t, uint32_t>
                 const uint32_t x0 = std::max(r[0x88d1] & 0x3fff, r[0x8270] & 0xffff), y0 = std::max(r[0x88d1] >> 16 & 0x3fff, r[0x8270] >> 16);
                 const uint32_t x1 = std::min(r[0x88d2] & 0x3fff, r[0x8271] & 0xffff), y1 = std::min(r[0x88d2] >> 16 & 0x3fff, r[0x8271] >> 16);
                 if (kind == 2) {   // clears a tile: here the memory at once
-                    const Image to = {r[0x8825] | (uint64_t)r[0x8826] << 32, 0, 4096, kHalf, r[0x8823] << 6, true};
+                    const Image to = {r[0x8825] | (uint64_t)r[0x8826] << 32, 0, (r[0x88d2] >> 16 & 0x3fff) + 1, kHalf, r[0x8823] << 6, true};
                     gpuOnly(to);
                     if (sLog.empty() || sLog.back() != "clear") sLog.push_back("clear");
                     uint16_t c[4];
