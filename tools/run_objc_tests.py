@@ -10,6 +10,7 @@ The test binary links:
     nmv2_atlas_test.mm, nmv2_xr10_test.mm, nmv2_video_test.mm, nmv2_cpu_writes_test.mm, nmv2_surface_wait_test.mm, nmv2_cut_test.mm, nmv2_drop_hidden_test.mm and nmv2_repeats_test.mm
     (these two also need this Mac's own GPU),
 against the host SDK's Metal.framework, so no Adreno hardware or kernel extension is needed.
+cpp/pm4-a740/tests/pm4_gen8_descriptors_test.cpp needs nothing but the pm4-a740 sources and runs first.
 
 With --mesa-src/--mesa-build (or NM_MESA_SRC/NM_MESA_BUILD, as for cpp/air-to-nir/tools/run_air_tests.py)
 pointing at a host build of the pinned Mesa, cpp/air-to-nir is linked in instead and NM_V2_NO_AIR_COMPILER is not
@@ -151,6 +152,10 @@ def main() -> int:
         *objs, runtime_obj, screen_obj = compile_all("a740", ["nmv2_objc_runtime_test.mm", "nmv2_screen_surface_test.mm"], [])
         *drop_objs, drop_obj, atlas_obj, xr10_obj, repeats_obj, cut_obj, video_obj, cpu_obj, wait_obj = compile_all("a810", ["nmv2_drop_hidden_test.mm", "nmv2_atlas_test.mm", "nmv2_xr10_test.mm", "nmv2_repeats_test.mm", "nmv2_cut_test.mm", "nmv2_video_test.mm", "nmv2_cpu_writes_test.mm", "nmv2_surface_wait_test.mm"], ["-DNM_PM4_CHIP=A8XX", "-DNM_DEFAULT_CHIP_ID=0x44010000u"])
 
+        words = td_path / "pm4_gen8_descriptors_test"
+        run(clang + ["-DNM_PM4_CHIP=A8XX", str(pm4_dir / "tests" / (words.name + ".cpp")),
+                     *(str(pm4_dir / "src" / s) for s in ("descriptors_a740.cpp", "ubwc_a740.cpp")), "-o", str(words)])
+        run([str(words)])
         mesa_libs: list[str] = []
         if with_air:
             air_dir = repo_root / "cpp/air-to-nir"
