@@ -4151,10 +4151,12 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
                                     const int32_t ex = cur_pass_oq.find_slot(ooff);
                                     if (ex >= 0) {
                                         cur_pass_oq.slots[static_cast<size_t>(ex)].mode = om;
+                                        cur_pass_oq.slots[static_cast<size_t>(ex)].goes_on |= oc.inline_args[2] != 0ULL;
                                     } else {
                                         NmOqSlotDesc sd{};
                                         sd.offset = ooff;
                                         sd.mode = om;
+                                        sd.goes_on = oc.inline_args[2] != 0ULL;
                                         cur_pass_oq.slots.push_back(sd);
                                     }
                                 }

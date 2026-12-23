@@ -242,8 +242,9 @@ uint64_t nm_v2_take_removed_draw_flips(void);
 // any more after it; on an error nothing has changed.
 uint32_t nm_v2_batch_plan_cuts(NmV2Device *dev, NmV2CommandBatch *batch, uint64_t formats, uint32_t part_us, uint32_t *at, uint32_t room);
 int32_t nm_v2_batch_cut_pass(NmV2Device *dev, NmV2CommandBatch *batch);
-// measured, long, cut, cuts, refused, ns of the cuts, submissions, ns of these, not measured; since the last call.
-void nm_v2_cut_stats(NmV2Device *dev, uint64_t out[9]);
+// measured, long, cut, cuts, refused, ns of the cuts, submissions, ns of these, not measured; small, first of its kind, short, long but
+// not to be cut; since the last call.
+void nm_v2_cut_stats(NmV2Device *dev, uint64_t out[13]);
 int32_t nm_v2_batch_merge_from(NmV2CommandBatch *dst, NmV2CommandBatch *src);
 
 int32_t nm_v2_batch_blit_fill_buffer(NmV2CommandBatch *batch, uint64_t dst_id, uint32_t dst_gen,

@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // NATIVE_METAL_CUT_PASSES: a long render pass goes to the GPU in several submissions. The same pass is encoded whole and cut; the driver's command
 // streams of both are read as the GPU reads them, and at every draw all registers, constants, descriptors and draw states must be the same. Where two
-// addresses differ, what lies there counts. The mock GPU says that every draw took as long as the test wants.
+// addresses differ, what lies there counts. The mock GPU says that every draw took as long as the test wants. Counted pixels are counted along: every
+// draw has a number of its own, and the visibility buffer must hold the same at the end.
 // Arguments: ROUNDS SEED for the random passes.
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
@@ -20,7 +21,8 @@ extern "C" id<MTLDevice> nm_v2_create_host_test_device(void);
 extern "C" id<MTLFunction> nm_v2_host_test_make_reflected_fn(id<MTLDevice> device, const char *name, NSUInteger fnType, const uint64_t slotMask[4], uint32_t maxSlot, BOOL fsUsesDescSet1);
 extern "C" void nm_v2_host_test_set_shader(id<MTLFunction> fn, const uint8_t sourceHash[32], uint32_t reflFlags, uint32_t fetches, uint64_t textures);
 extern "C" void nm_v2_host_test_set_vertex_reads(id<MTLFunction> fn, uint32_t slots, uint32_t uboSlot, uint32_t uboBytes, uint32_t writes);
-extern "C" void nm_v2_host_test_cut_stats(id<MTLDevice> device, uint64_t out[9]);
+extern "C" void nm_v2_host_test_cut_stats(id<MTLDevice> device, uint64_t out[13]);
+extern "C" uint64_t nm_v2_host_test_cut_reason(const char *name);
 extern "C" uint32_t nm_v2_host_test_texture_hw_sample_count(id<MTLTexture> tex);
 extern "C" void nm_v2_test_us_per_draw(float us);
 extern "C" void nm_v2_test_forget_batches(void);
@@ -28,17 +30,18 @@ extern "C" size_t nm_v2_test_batch(uint32_t at, uint8_t *to, size_t room, uint64
 extern "C" size_t nm_v2_test_batch_memory(uint32_t at, uint64_t va, uint8_t *to, size_t room);
 extern "C" const char *nm_pm4_a740_last_error_detail(void);
 
-enum Stat { kMeasured, kLong, kCut, kCuts, kRefused, kCutNs, kCommits, kCommitNs, kUnseen };
+enum Stat { kMeasured, kLong, kCut, kCuts, kRefused, kCutNs, kCommits, kCommitNs, kUnseen, kSmall, kFirst, kShort, kWhole };
 static const NSUInteger N = 1024;
 static int sFailed, sMode;  // 0 off, 1 cut, 2 measured only
 static void check(const std::string &what, bool ok) { printf("%s: %s\n", ok ? "PASS" : "FAIL", what.c_str()); sFailed += !ok; }
 
 static id<MTLDevice> dev;
 static id<MTLCommandQueue> queue;
-static id<MTLTexture> color, deep, small, smallDeep, many, manyDeep, pictures[4];
+static id<MTLTexture> color, deep, onlyDeep, onlyStencil, small, smallDeep, many, manyDeep, pictures[4];
 static id<MTLSamplerState> samplers[2];
 static std::vector<id<MTLRenderPipelineState>> pipes;
 static id<MTLRenderPipelineState> fetching, samplePipe;
+static id<MTLBuffer> counts;
 static std::vector<id<MTLDepthStencilState>> tests;
 static id<MTLBuffer> vertices, indices, arguments;
 
@@ -50,6 +53,12 @@ struct Shot {
     std::map<uint64_t, Words> loads;
     uint32_t batch;
 };
+// The GPU's memory as far as the counting goes, the pixels counted so far, the draws, and the copies and clears of the 2D engine.
+struct Counting { std::map<uint64_t, uint32_t> memory; uint64_t pixels = 0, draws = 0, blits = 0; };
+static Counting sGpu;
+static const uint64_t kScratch = 0x7100000000ull;
+static uint64_t load64(uint64_t va) { return sGpu.memory[va] | (uint64_t)sGpu.memory[va + 4] << 32; }
+static void store64(uint64_t va, uint64_t v) { sGpu.memory[va] = (uint32_t)v; sGpu.memory[va + 4] = (uint32_t)(v >> 32); }
 static void run(uint32_t batch, const uint32_t *w, size_t count, Shot &now, std::vector<Shot> &out, int depth = 0) {
     for (size_t i = 0; i < count;) {
         const uint32_t type = w[i] >> 28;
@@ -84,6 +93,19 @@ static void run(uint32_t batch, const uint32_t *w, size_t count, Shot &now, std:
                 s.draw.assign(p, p + n);
                 s.draw.push_back(op);
                 out.push_back(s);
+                sGpu.pixels += 1000003ull * ++sGpu.draws % 100000 * (sGpu.draws % 3 != 0);  // some draws nothing is seen of
+            } else if (op == 0x2c) ++sGpu.blits;
+            else if (op == 0x3d) for (size_t k = 2; k < n; ++k) sGpu.memory[(p[0] | (uint64_t)p[1] << 32) + 4 * (k - 2)] = p[k];  // CP_MEM_WRITE
+            else if (op == 0x46 && n >= 3 && (p[0] & 0x1000)) {  // CP_EVENT_WRITE7 with the sample count: the start, or the end, which adds the difference
+                const uint64_t at = p[1] | (uint64_t)p[2] << 32;
+                if (p[0] & 0x4000) store64(at + 8, load64(at + 8) + sGpu.pixels - load64(at));
+                else store64(at, sGpu.pixels);
+            } else if (op == 0x73) {  // CP_MEM_TO_MEM
+                uint64_t sum = 0;
+                for (size_t k = 3; k + 1 < n; k += 2) sum += load64(p[k] | (uint64_t)p[k + 1] << 32);
+                store64(p[1] | (uint64_t)p[2] << 32, sum);
+            } else if (op == 0x45 && (p[0] & 7) == 4) {  // CP_COND_WRITE5, not equal
+                if ((sGpu.memory[p[1] | (uint64_t)p[2] << 32] & p[4]) != p[3]) sGpu.memory[p[5] | (uint64_t)p[6] << 32] = p[7];
             }
         }
         i += n + 1;
@@ -98,7 +120,8 @@ static std::vector<Shot> shots(uint32_t at) {
     config.max_dwords_per_ib = 1000000; config.max_bo_refs_per_ib = 65536; config.max_relocs_per_ib = 1048576; config.max_segments = 128;
     config.chip_id = (uint32_t)about[1];
     NmPm4SegmentedResult pm4 = {};
-    const int status = (int)nm_pm4_a740_emit_batch_inprocess(bytes.data(), bytes.size(), about[0], &config, &pm4);
+    const NmPm4OqConfig counting = {kScratch, 65536, 0, {}};
+    const int status = (int)nm_pm4_a740_emit_batch_inprocess_with_oq(bytes.data(), bytes.size(), about[0], &config, &counting, &pm4);
     if (status) { printf("FAIL: the command stream: %d %s\n", status, nm_pm4_a740_last_error_detail()); exit(1); }
     std::vector<Shot> out;
     Shot now;
@@ -106,15 +129,20 @@ static std::vector<Shot> shots(uint32_t at) {
     nm_pm4_a740_result_free(&pm4);
     return out;
 }
-struct Seen { std::vector<Shot> shots; std::vector<size_t> parts; uint32_t first = 0; };
+struct Seen { std::vector<Shot> shots; std::vector<size_t> parts; uint32_t first = 0; std::vector<uint32_t> counted; uint64_t blits = 0; };
 static Seen seen(uint32_t from) {
     Seen s;
     s.first = from;
+    sGpu = {};
+    const uint64_t base = counts.gpuAddress;
+    for (uint64_t k = 0; k < counts.length; k += 4) sGpu.memory[base + k] = 77 + (uint32_t)k;  // what an earlier pass left
     for (uint32_t i = from; i < batches(); ++i) {
         std::vector<Shot> one = shots(i);
         s.parts.push_back(one.size());
         for (Shot &x : one) s.shots.push_back(std::move(x));
     }
+    for (uint64_t k = 0; k < counts.length; k += 4) s.counted.push_back(sGpu.memory[base + k]);
+    s.blits = sGpu.blits;
     return s;
 }
 struct Pair { uint32_t i, j; };  // the two batches
@@ -140,12 +168,12 @@ static bool alike(const Pair &p, uint64_t x, uint64_t y, int depth) {
     return false;
 }
 // Registers that a draw does not read: those of the 2D engine, which clears the targets, the one that only says what to load again (SP_UPDATE_CNTL),
-// the restart index without indices, with an indirect draw the two offsets that the command itself writes, and vertex buffers and formats if the pipeline has no
+// the restart index without indices, how pixels are counted (RB_SAMPLE_COUNTER_CNTL, set where counting starts), with an indirect draw the two offsets that the command itself writes, and vertex buffers and formats if the pipeline has no
 // vertex attributes.
 static bool ignored(uint32_t reg, const Shot &s, bool attributes) {
     if (reg >= 0xa010 && reg < 0xa0f0) return !attributes;
     const uint32_t op = s.draw.back(), source = s.draw[0] >> 6 & 3;
-    if (reg >> 4 == 0x850 || (reg >= 0x8c00 && reg < 0x8c30) || reg == 0xa9bf || reg == 0xb2d2 || reg == 0xab1f) return true;
+    if (reg >> 4 == 0x850 || (reg >= 0x8c00 && reg < 0x8c30) || reg == 0xa9bf || reg == 0xb2d2 || reg == 0xab1f || reg == 0x8891) return true;
     if (reg == 0x9b15) return source == 2;  // DI_SRC_SEL_AUTO_INDEX
     return (reg == 0xa00e || reg == 0xa00f) && op == 0x2a;
 }
@@ -206,7 +234,7 @@ static id<MTLCommandBuffer> pass(const std::function<void(Enc)> &body, MTLRender
     [cb waitUntilCompleted];
     return cb;
 }
-static std::vector<uint64_t> stats(void) { std::vector<uint64_t> s(9); nm_v2_host_test_cut_stats(dev, s.data()); return s; }
+static std::vector<uint64_t> stats(void) { std::vector<uint64_t> s(13); nm_v2_host_test_cut_stats(dev, s.data()); return s; }
 // The driver goes by the longer one of the last two passes of a kind: this makes it take the next one for a short one.
 static void calm(MTLRenderPassDescriptor *(^rp)(void) = nil) {
     nm_v2_test_us_per_draw(0.01f);
@@ -232,11 +260,22 @@ static std::string compare(const Seen &a, const Seen &b) {
         const std::string d = differ(a.shots[i], b.shots[i], i < sAttributes.size() && sAttributes[i]);
         if (!d.empty()) return "draw " + std::to_string(i) + " (part " + std::to_string(b.shots[i].batch - b.first) + "): " + d;
     }
+    if (a.blits != b.blits) return std::to_string(a.blits) + " and " + std::to_string(b.blits) + " clears and copies";
+    for (size_t k = 0; k < a.counted.size(); ++k) if (a.counted[k] != b.counted[k]) return "counted at " + std::to_string(4 * k) + ": " + std::to_string(a.counted[k]) + " and " + std::to_string(b.counted[k]);
     return "";
 }
 static std::string sizes(const Seen &s) { std::string t; for (size_t n : s.parts) t += (t.empty() ? "" : " ") + std::to_string(n); return t; }
 
-static void randomDraws(Enc e, int n, std::minstd_rand r, bool fetch = false) {
+// Targets as an app may have them: depth and stencil in one texture, in two, and several samples that are resolved at the end.
+enum Kind { kPlain, kTwoPlanes, kResolved };
+static MTLRenderPassDescriptor *kindOf(Kind k, bool counted, bool adds) {
+    MTLRenderPassDescriptor *rp = k == kResolved ? targets(many, manyDeep) : targets(color, deep);
+    if (k == kTwoPlanes) { rp.depthAttachment.texture = onlyDeep; rp.stencilAttachment.texture = onlyStencil; }
+    if (k == kResolved) { rp.colorAttachments[0].resolveTexture = color; rp.colorAttachments[0].storeAction = MTLStoreActionMultisampleResolve; }
+    if (counted) { rp.visibilityResultBuffer = counts; if (adds) [(id)rp setValue:@1 forKey:@"visibilityResultType"]; }
+    return rp;
+}
+static void randomDraws(Enc e, int n, std::minstd_rand r, bool fetch = false, bool counted = false) {
     std::vector<uint8_t> bytes(64);
     const auto put = [&](int stage) { for (auto &b : bytes) b = (uint8_t)r(); stage ? [e setFragmentBytes:bytes.data() length:64 atIndex:0] : [e setVertexBytes:bytes.data() length:64 atIndex:0]; };
     [e setRenderPipelineState:pipes[0]];
@@ -268,6 +307,10 @@ static void randomDraws(Enc e, int n, std::minstd_rand r, bool fetch = false) {
             case 16: [e setVertexBufferOffset:16 * (r() % 64) atIndex:2]; break;
             case 15: [e setTriangleFillMode:(MTLTriangleFillMode)(r() % 2)]; break;
         }
+        if (counted && r() % 6 == 0) {
+            const uint32_t how = r() % 4;
+            [e setVisibilityResultMode:how == 1 ? MTLVisibilityResultModeBoolean : how == 2 ? MTLVisibilityResultModeCounting : MTLVisibilityResultModeDisabled offset:how == 1 || how == 2 ? 16 * (r() % 6) + 8 * (how - 1) : 0];  // a place is for one of them
+        }
         if (fetch && r() % 40 == 0) { pipe = 0; [e setRenderPipelineState:fetching]; }
         const uint32_t way = r() % 8;
         for (int k = 0; k < run; ++k) {
@@ -282,24 +325,33 @@ static void randomDraws(Enc e, int n, std::minstd_rand r, bool fetch = false) {
 static void randomPasses(int rounds, unsigned seed) {
     printf("== random passes\n");
     std::minstd_rand r(seed);
-    size_t drawn = 0, parts = 0, bad = 0, uneven = 0;
+    size_t drawn = 0, parts = 0, bad = 0, uneven = 0, cutOf[3][2] = {};
+    const bool several = nm_v2_host_test_texture_hw_sample_count(many) > 1, sums = [MTLRenderPassDescriptor instancesRespondToSelector:NSSelectorFromString(@"setVisibilityResultType:")];
     for (int round = 0; round < rounds; ++round) @autoreleasepool {
         const std::minstd_rand own(1 + r() % 1000000);
         const int n = 30 + (int)(r() % 120);
         const float us = 50.f + r() % 200;
         const bool fetch = r() % 5 == 0;
         Seen whole, after;
-        twice(us, [&] { pass([&](Enc e) { randomDraws(e, n, own, fetch); }); }, whole, after);
+        const Kind kind = (Kind)(r() % 3);
+        const bool counted = r() % 2, adds = sums && r() % 3 == 0;
+        MTLRenderPassDescriptor *(^rp)(void) = ^{ return kindOf(kind, counted, adds); };
+        twice(us, [&] { pass([&](Enc e) { randomDraws(e, n, own, fetch, counted); }, rp()); }, whole, after, rp);
+        cutOf[kind][counted] += after.parts.size() > 1;
         const std::string d = compare(whole, after);
         drawn += whole.shots.size(); parts += after.parts.size();
-        if (whole.parts.size() != 1 || !d.empty()) { if (++bad <= 3) printf("  round %d: %s; %s\n", round, d.c_str(), sizes(after).c_str()); }
+        if (whole.parts.size() != 1 || !d.empty()) { if (++bad <= 3) printf("  round %d (targets %d, counted %d%s): %s; %s\n", round, kind, counted, adds ? " and added" : "", d.c_str(), sizes(after).c_str()); }
         const float all = whole.shots.size() * us;
         const size_t want = sMode != 1 || all <= 6000 ? 1 : std::min<size_t>(8, std::max<size_t>(2, (size_t)ceilf(all / 4950)));
-        if (!fetch && after.parts.size() != want) { if (++uneven <= 3) printf("  round %d: %zu draws of %.0f us, %zu parts wanted: %s\n", round, whole.shots.size(), us, want, sizes(after).c_str()); }
+        if (!fetch && !counted && !(several && kind == kResolved) && after.parts.size() != want) { if (++uneven <= 3) printf("  round %d: %zu draws of %.0f us, %zu parts wanted: %s\n", round, whole.shots.size(), us, want, sizes(after).c_str()); }
     }
     printf("  %zu draws, %zu parts\n", drawn, parts);
     check(std::to_string(rounds) + " random passes: the same state at every draw", !bad);
     check("as many parts as the time asks for", !uneven);
+    printf("  cut: one texture %zu, counted %zu; two planes %zu, counted %zu; resolved %zu, counted %zu\n", cutOf[0][0], cutOf[0][1], cutOf[1][0], cutOf[1][1], cutOf[2][0], cutOf[2][1]);
+    bool every = true;
+    for (int k = 0; k < (several ? 2 : 3); ++k) for (size_t c : cutOf[k]) every = every && c;
+    check("passes of every kind are cut", sMode != 1 || every);
     check(sMode == 1 ? "enough is cut to prove something" : "nothing is cut", sMode == 1 ? parts > 2u * (unsigned)rounds : parts == (unsigned)rounds);
 }
 static void cases(void) {
@@ -328,19 +380,33 @@ static void cases(void) {
         [p endEncoding]; [cb commit]; [cb waitUntilCompleted]; });
     const Seen reads = one("the target is read from draw 50 on: only cut before", 200, 3, [] { pass([](Enc e) { plainDraws(e, 50); [e setRenderPipelineState:fetching]; for (int i = 0; i < 50; ++i) [e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3]; }); });
     check("the reading draws stay together", !on || (reads.parts.size() == 3 && reads.parts[2] == 60));
-    // A pass that can count pixels: the host cannot write its command stream, the batches tell.
-    calm();
-    id<MTLBuffer> counts = [dev newBufferWithLength:256 options:0];
-    uint32_t most = 0;
-    for (int i = 0; i < 3; ++i) {
-        MTLRenderPassDescriptor *rp = targets(color, deep);
-        rp.visibilityResultBuffer = counts;
-        nm_v2_test_us_per_draw(200);
-        nm_v2_test_forget_batches();
-        pass([](Enc e) { [e setVisibilityResultMode:MTLVisibilityResultModeCounting offset:0]; plainDraws(e, 100); }, rp);
-        most = std::max(most, batches());
-    }
-    check("pixels are counted: whole", most == 1);
+    one("depth and stencil in two textures", 200, 5, [] { pass([](Enc e) { plainDraws(e, 100); }, kindOf(kTwoPlanes, false, false)); }, ^{ return kindOf(kTwoPlanes, false, false); });
+    one("several samples that are resolved, if the driver has them: whole", 200, nm_v2_host_test_texture_hw_sample_count(many) > 1 ? 1 : 5,
+        [] { pass([](Enc e) { [e setRenderPipelineState:samplePipe]; for (int i = 0; i < 100; ++i) [e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:i vertexCount:3]; }, kindOf(kResolved, false, false)); }, ^{ return kindOf(kResolved, false, false); });
+    const auto query = [](int from, int to, MTLVisibilityResultMode mode) { return [=] { pass([=](Enc e) {
+        plainDraws(e, from); [e setVisibilityResultMode:mode offset:16]; plainDraws(e, to - from); [e setVisibilityResultMode:MTLVisibilityResultModeDisabled offset:0]; plainDraws(e, 100 - to); }, kindOf(kPlain, true, false)); }; };
+    MTLRenderPassDescriptor *(^counted)(void) = ^{ return kindOf(kPlain, true, false); };
+    one("a visibility buffer and no query", 200, 5, [] { pass([](Enc e) { plainDraws(e, 100); }, kindOf(kPlain, true, false)); }, counted);
+    one("a query from the first to the last draw: whole", 200, 1, query(0, 100, MTLVisibilityResultModeCounting), counted);
+    const Seen late = one("a query of draws 10 to 50: the cut waits for its end, and two that waited are one", 200, 4, query(10, 50, MTLVisibilityResultModeCounting), counted);
+    check("cut right after the query", !on || late.parts == std::vector<size_t>({50, 10, 20, 20}));
+    one("the same, only seen or not", 200, 4, query(10, 50, MTLVisibilityResultModeBoolean), counted);
+    one("the same place counted to in every part", 200, 5, [] { pass([](Enc e) { for (int i = 0; i < 10; ++i) {
+        [e setVisibilityResultMode:MTLVisibilityResultModeCounting offset:24]; plainDraws(e, 5); [e setVisibilityResultMode:MTLVisibilityResultModeDisabled offset:0]; plainDraws(e, 5); } }, kindOf(kPlain, true, false)); }, counted);
+    printf("== what the log line says\n");
+    for (const char *n : {"passes", "parallel", "layers", "samples", "twin", "rows", "withquery", "withstencil", "withresolve", "counting", "reads", "nodevice"}) (void)nm_v2_host_test_cut_reason(n);
+    calm(counted);
+    (void)stats();
+    nm_v2_test_us_per_draw(200);
+    for (int i = 0; i < 3; ++i) query(0, 100, MTLVisibilityResultModeCounting)();
+    pass([](Enc e) { plainDraws(e, 100); }, targets(small, smallDeep));
+    { id<MTLCommandBuffer> cb = [queue commandBuffer]; id<MTLParallelRenderCommandEncoder> p = [cb parallelRenderCommandEncoderWithDescriptor:targets(color, deep)];
+      Enc e = [p renderCommandEncoder]; plainDraws(e, 5); [e endEncoding]; [p endEncoding]; [cb commit]; [cb waitUntilCompleted]; }
+    const auto why = [](const char *n) { return nm_v2_host_test_cut_reason(n); };
+    const uint64_t all = why("passes"), queries = why("withquery"), waits = why("counting"), apart = why("parallel");
+    const std::vector<uint64_t> told = stats();
+    printf("  passes %llu withquery %llu counting %llu parallel %llu, small %llu first %llu short %llu whole %llu\n", all, queries, waits, apart, told[kSmall], told[kFirst], told[kShort], told[kWhole]);
+    check("every pass is counted, and why it is whole", sMode == 0 ? all == 0 : queries == 7 && told[kSmall] == 1 && (sMode != 1 || waits >= 1));
     printf("== several passes in one command buffer\n");
     const auto two = [](int a, int b) { return [=] {
         id<MTLCommandBuffer> cb = [queue commandBuffer];
@@ -421,6 +487,8 @@ int main(int argc, char **argv) {
         queue = [dev newCommandQueue];
         color = target(MTLPixelFormatBGRA8Unorm, N); deep = target(MTLPixelFormatDepth32Float_Stencil8, N);
         small = target(MTLPixelFormatBGRA8Unorm, 512); smallDeep = target(MTLPixelFormatDepth32Float_Stencil8, 512);
+        onlyDeep = target(MTLPixelFormatDepth32Float, N); onlyStencil = target(MTLPixelFormatStencil8, N);
+        counts = [dev newBufferWithLength:256 options:0];
         many = target(MTLPixelFormatBGRA8Unorm, N, 4); manyDeep = target(MTLPixelFormatDepth32Float_Stencil8, N, 4);
         for (auto &p : pictures) p = target(MTLPixelFormatBGRA8Unorm, 64);
         for (int i = 0; i < 2; ++i) { MTLSamplerDescriptor *d = [MTLSamplerDescriptor new]; d.minFilter = i ? MTLSamplerMinMagFilterLinear : MTLSamplerMinMagFilterNearest; samplers[i] = [dev newSamplerStateWithDescriptor:d]; }

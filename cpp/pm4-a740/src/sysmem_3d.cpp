@@ -5377,7 +5377,7 @@ NmEmitStatus emit_oq_epilogue(IbWriter &writer, uint64_t oq_scratch_va, uint64_t
     if (!vis_accumulate) {
         bool zeroed_any = false;
         for (uint32_t k = 0u; k < slot_count; ++k) {
-            if (slots[k].mode != NM_VISIBILITY_RESULT_BOOLEAN) continue;
+            if (slots[k].mode != NM_VISIBILITY_RESULT_BOOLEAN || slots[k].goes_on) continue;
             const uint64_t dst_va = vis_buf_va + slots[k].offset;
             const uint32_t mw_pkt[4] = {
                 static_cast<uint32_t>(dst_va & 0xFFFFFFFFu),
@@ -5399,7 +5399,7 @@ NmEmitStatus emit_oq_epilogue(IbWriter &writer, uint64_t oq_scratch_va, uint64_t
         const uint64_t accum_va = oq_scratch_va + static_cast<uint64_t>(k) * 32ULL + 8ULL;
         const uint64_t dst_va = vis_buf_va + slots[k].offset;
         if (slots[k].mode == NM_VISIBILITY_RESULT_COUNTING) {
-            if (!vis_accumulate) {
+            if (!vis_accumulate && !slots[k].goes_on) {
                 const auto m2m0 = CP_MEM_TO_MEM_0(._double = true, .wait_for_mem_writes = false);
                 const uint32_t pkt[5] = {
                     static_cast<uint32_t>(m2m0.value),

@@ -408,6 +408,8 @@ enum PlannedOp {
     SetVisibilityResult {
         mode: VisibilityResultMode,
         offset: u64,
+        /// An earlier part of this pass counted there: add to it, see `cut_active_pass`.
+        goes_on: bool,
     },
     SetBlendColor {
         rgba: [f32; 4],
@@ -640,6 +642,8 @@ pub struct CommandPlan {
     /// Pass-scoped separate stencil attachments (`(pass_id, attachment)`) when a render pass
     /// pairs distinct depth and stencil textures. Empty on combined/depth-only/stencil-only passes.
     pass_separate_stencil: Vec<(u32, RenderPassAttachment)>,
+    /// The open pass goes on from an earlier plan: the pass, and where it has counted pixels already.
+    counted_before: Option<(u32, Vec<u64>)>,
     /// Batch-scoped 32B-aligned OQ scratch buffer `(token, gpu_va, size_bytes)` for `NmPm4OqConfig`.
     oq_scratch: Option<(NmResourceToken, u64, u32)>,
     /// Commit-time patchable direct ST6_UBO entries: `(patch_id, ops_index)`.
@@ -745,6 +749,7 @@ impl CommandPlan {
             pass_use_resources: BTreeMap::new(),
             pass_visibility: Vec::new(),
             pass_separate_stencil: Vec::new(),
+            counted_before: None,
             oq_scratch: None,
             ubo_patch_entries: Vec::new(),
             marked_draws: Vec::new(),
@@ -780,6 +785,7 @@ impl CommandPlan {
             pass_use_resources: BTreeMap::new(),
             pass_visibility: Vec::new(),
             pass_separate_stencil: Vec::new(),
+            counted_before: None,
             oq_scratch: None,
             ubo_patch_entries: Vec::new(),
             marked_draws: Vec::new(),
@@ -837,6 +843,7 @@ impl CommandPlan {
         self.pass_use_resources.clear();
         self.pass_visibility.clear();
         self.pass_separate_stencil.clear();
+        self.counted_before = None;
         self.oq_scratch = None;
         self.ubo_patch_entries.clear();
         self.marked_draws.clear();
@@ -2526,8 +2533,10 @@ impl CommandPlan {
         if mode != VisibilityResultMode::Disabled && (offset & 7) != 0 {
             return Err(EmitStatus::InvalidArgument.into());
         }
+        let goes_on = mode != VisibilityResultMode::Disabled
+            && self.counted_before.as_ref().is_some_and(|(pid, at)| *pid == self.active_pass_id && at.contains(&offset));
         self.ops
-            .push(PlannedOp::SetVisibilityResult { mode, offset });
+            .push(PlannedOp::SetVisibilityResult { mode, offset, goes_on });
         Ok(())
     }
 
@@ -2590,15 +2599,12 @@ impl CommandPlan {
         Some(PassLook {
             kind: h.finish(),
             pixels: u64::from(desc.render_width) * u64::from(desc.render_height),
-            // Both halves have to find in memory everything the pass has: no samples to resolve, no other planes, nothing being counted.
+            // Both halves have to find in memory everything the pass has: no samples to resolve, no layers.
             may_cut: desc.sample_count <= 1
                 && array_len <= 1
                 && desc.color_attachments.iter().all(|a| a.resolve_texture.is_none())
-                && self.oq_scratch.is_none()
                 && self.aside.is_none()
-                && !self.committed
-                && !self.pass_visibility.iter().any(|&(p, _, _)| p == pid)
-                && pass_separate_stencil_for(&self.pass_separate_stencil, pid).is_none(),
+                && !self.committed,
         })
     }
 
@@ -2615,7 +2621,8 @@ impl CommandPlan {
 
     /// Ends the open pass here and goes on with it in `next`, an empty plan that is to be submitted right after this one. This half
     /// keeps everything in memory, the other one loads it and does at the end what the pass was to do. None of the state set so far
-    /// is in `next`: whoever records has to set all of it again. Changes nothing if the pass cannot be cut.
+    /// is in `next`: whoever records has to set all of it again. Where this half counted pixels the other one adds to it.
+    /// Changes nothing if the pass cannot be cut, as while pixels are being counted.
     pub fn cut_active_pass(&mut self, next: &mut Self) -> Result<(), PlanError> {
         use native_metal_schema::attachment_flags as af;
         if !self.look_at_active_pass().is_some_and(|l| l.may_cut) {
@@ -2632,6 +2639,28 @@ impl CommandPlan {
         let (Some((unsplittable, array_len)), Some(at)) = (begin, self.active_pass_desc) else {
             return Err(PlanError::PassNotOpen);
         };
+        let mut counted = match &self.counted_before {
+            Some((p, at)) if *p == pid => at.clone(),
+            _ => Vec::new(),
+        };
+        let of_pass = self.ops.iter().rev().take_while(|op| !matches!(op, PlannedOp::BeginPass { .. }));
+        for (n, (mode, offset)) in of_pass
+            .filter_map(|op| match *op {
+                PlannedOp::SetVisibilityResult { mode, offset, .. } => Some((mode, offset)),
+                _ => None,
+            })
+            .enumerate()
+        {
+            if mode == VisibilityResultMode::Disabled {
+                continue;
+            }
+            if n == 0 {
+                return Err(EmitStatus::UnsupportedFeature.into()); // it is counting now
+            }
+            if !counted.contains(&offset) {
+                counted.push(offset);
+            }
+        }
         let first = &mut self.arenas.pass_descs[at as usize];
         let mut second = first.clone();
         // It is only cut because it is drawn directly. A half with fewer draws must not go to tiles for that.
@@ -2649,6 +2678,14 @@ impl CommandPlan {
             second.stencil_flags = set(second.stencil_flags, af::STENCIL_LOAD_MASK, af::STENCIL_LOAD_SHIFT, LoadAction::Load as u32);
         }
         next.begin_render_pass_with_desc_array_len(second, unsplittable, array_len)?;
+        let to = next.active_pass_id;
+        if let Some((_, st)) = self.pass_separate_stencil.iter_mut().find(|(p, _)| *p == pid) {
+            next.explicit_leases.add(st.texture, ACCESS_READ | ACCESS_WRITE);
+            next.pass_separate_stencil.push((to, RenderPassAttachment { load_action: LoadAction::Load, ..*st }));
+            st.store_action = StoreAction::Store;
+        }
+        self.hand_on_visibility(pid, next);
+        next.counted_before = (!counted.is_empty()).then_some((to, counted));
         if let Some(uses) = self.pass_use_resources.get(&pid) {
             for &(token, access) in uses {
                 next.use_resource(token, access);
@@ -2660,6 +2697,20 @@ impl CommandPlan {
             next.watches.push(PassWatch { pass_id: next.active_pass_id, kind: w.kind, first_draw: w.first_draw + w.draws, draws: 0, goes_on: false });
         }
         Ok(())
+    }
+
+    /// The pass now open in `next` counts pixels to where the pass `pid` of this plan does.
+    fn hand_on_visibility(&self, pid: u32, next: &mut Self) {
+        if let Some(&(_, buffer, how)) = self.pass_visibility.iter().find(|&&(p, _, _)| p == pid) {
+            next.explicit_leases.add(buffer, ACCESS_READ | ACCESS_WRITE);
+            next.pass_visibility.push((next.active_pass_id, buffer, how));
+            if let Some((scratch, va, bytes)) = self.oq_scratch {
+                if scratch.id != 0 {
+                    next.explicit_leases.add(scratch, ACCESS_READ | ACCESS_WRITE);
+                }
+                next.oq_scratch = Some((scratch, va, bytes));
+            }
+        }
     }
 
     /// Moves the open pass, in which nothing was recorded yet, to `next` as it is. For a cut between two passes.
@@ -2675,6 +2726,13 @@ impl CommandPlan {
             return Err(EmitStatus::InvalidArgument.into());
         }
         next.begin_render_pass_with_desc_array_len(self.arenas.pass_descs[at as usize].clone(), unsplittable, array_len)?;
+        self.hand_on_visibility(pid, next);
+        self.pass_visibility.retain(|&(p, _, _)| p != pid);
+        if let Some(n) = self.pass_separate_stencil.iter().position(|&(p, _)| p == pid) {
+            let (_, st) = self.pass_separate_stencil.remove(n);
+            next.explicit_leases.add(st.texture, ACCESS_READ | ACCESS_WRITE);
+            next.pass_separate_stencil.push((next.active_pass_id, st));
+        }
         self.ops.pop();
         self.arenas.pass_descs.pop();
         self.active_pass_id = 0;
@@ -7140,7 +7198,7 @@ impl CommandPlan {
                         ],
                     });
                 }
-                PlannedOp::SetVisibilityResult { mode, offset } => {
+                PlannedOp::SetVisibilityResult { mode, offset, goes_on } => {
                     if cur_pass_id == 0 {
                         return Err(PlanError::PassNotOpen);
                     }
@@ -7159,7 +7217,7 @@ impl CommandPlan {
                         resource_count: 0,
                         payload_offset: 0,
                         payload_bytes: 0,
-                        inline_args: [u64::from(mode as u32), offset, 0, 0, 0],
+                        inline_args: [u64::from(mode as u32), offset, u64::from(goes_on), 0, 0],
                     });
                 }
                 PlannedOp::SetBlendColor { rgba } => {
@@ -13403,6 +13461,69 @@ mod occlusion_query_tests {
             assert_eq!(super::deferred_store_action_tests::extract_begin_pass_payload(&frozen.batch_bytes).render_mode, RenderMode::Sysmem as u32);
             assert!(frozen.leases.iter().any(|(t, _)| t == read)); // the second one's too: the pass said it uses it
         }
+    }
+
+    #[test]
+    fn a_cut_pass_keeps_its_stencil_plane_and_its_counts() {
+        let mut reg = ResourceRegistry::new(1, MemoryLimits::default());
+        let [color, depth] = cut_test_targets(&mut reg);
+        let (counts, scratch, stencil) = (reg_buf(&mut reg, 10, 4096), reg_buf(&mut reg, 11, 65536), reg_buf(&mut reg, 12, 65536));
+        let plan = |id| CommandPlan::new(id, BackendKind::XnuAdreno, 0, 0);
+        let ops = |p: &CommandPlan| -> Vec<(u64, bool)> {
+            let of = |op: &PlannedOp| match *op {
+                PlannedOp::SetVisibilityResult { mode, offset, goes_on } if mode != VisibilityResultMode::Disabled => Some((offset, goes_on)),
+                _ => None,
+            };
+            p.ops.iter().filter_map(of).collect()
+        };
+        let mut one = plan(90);
+        one.begin_render_pass_with_desc(cut_test_pass(color, depth), true).unwrap();
+        one.set_active_pass_visibility_result(counts, VisibilityResultType::Reset).unwrap();
+        one.set_oq_scratch(scratch, 0x10_0000, 65536).unwrap();
+        one.pass_separate_stencil.push((one.active_pass_id, RenderPassAttachment { texture: stencil, resolve_texture: None, load_action: LoadAction::Clear, store_action: StoreAction::DontCare, clear_value: [7; 4] }));
+        let count = |p: &mut CommandPlan, at: u64| {
+            p.set_visibility_result(VisibilityResultMode::Counting, at).unwrap();
+            p.draw_primitives(PrimitiveType::TriangleList, 0, 3, 1, 0).unwrap();
+        };
+        let stop = |p: &mut CommandPlan| p.set_visibility_result(VisibilityResultMode::Disabled, 0).unwrap();
+        // It moves as a whole while nothing is recorded.
+        let mut two = plan(91);
+        one.move_fresh_pass(&mut two).unwrap();
+        assert!(one.pass_visibility.is_empty() && one.pass_separate_stencil.is_empty() && one.ops.is_empty());
+        assert_eq!((two.pass_visibility.len(), two.pass_separate_stencil[0].1.load_action as u32, two.oq_scratch), (1, LoadAction::Clear as u32, Some((scratch, 0x10_0000, 65536))));
+        count(&mut two, 8);
+        let mut three = plan(92);
+        assert!(two.cut_active_pass(&mut three).is_err() && three.ops.is_empty()); // it is counting
+        count(&mut two, 16);
+        stop(&mut two);
+        two.cut_active_pass(&mut three).unwrap();
+        count(&mut three, 24);
+        count(&mut three, 8);
+        stop(&mut three);
+        let mut four = plan(93);
+        three.cut_active_pass(&mut four).unwrap();
+        for at in [16, 24, 32, 8] {
+            count(&mut four, at);
+        }
+        four.end_render_pass().unwrap();
+        assert_eq!(ops(&two), [(8, false), (16, false)]);
+        assert_eq!(ops(&three), [(24, false), (8, true)]);
+        assert_eq!(ops(&four), [(16, true), (24, true), (32, false), (8, true)]);
+        let actions = |p: &CommandPlan| (p.pass_separate_stencil[0].1.load_action as u32, p.pass_separate_stencil[0].1.store_action as u32);
+        let (clear, load, store, drop) = (LoadAction::Clear as u32, LoadAction::Load as u32, StoreAction::Store as u32, StoreAction::DontCare as u32);
+        assert_eq!([actions(&two), actions(&three), actions(&four)], [(clear, store), (load, store), (load, drop)]);
+        for p in [&two, &three, &four] {
+            let of = &p.pass_visibility[0];
+            assert!(of.1 == counts && matches!(of.2, VisibilityResultType::Reset) && p.oq_scratch == two.oq_scratch);
+            for t in [counts, scratch, stencil] {
+                assert!(p.explicit_leases.iter().any(|(have, _)| have == t));
+            }
+        }
+        // A later pass counts anew at the same place.
+        four.begin_render_pass_with_desc(cut_test_pass(color, depth), true).unwrap();
+        four.set_active_pass_visibility_result(counts, VisibilityResultType::Reset).unwrap();
+        count(&mut four, 8);
+        assert_eq!(ops(&four).last(), Some(&(8, false)));
     }
 
     #[test]

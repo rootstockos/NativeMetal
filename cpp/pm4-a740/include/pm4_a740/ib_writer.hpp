@@ -1114,6 +1114,7 @@ struct NmOqSlotDesc {
     uint64_t offset = 0ULL;
     uint32_t mode = 0u;
     bool closed_in_pass = false;
+    bool goes_on = false;  // an earlier submission of the pass has counted here: add to it
 };
 
 NmEmitStatus emit_oq_init(IbWriter &writer, uint64_t oq_scratch_va, uint32_t slot_count,

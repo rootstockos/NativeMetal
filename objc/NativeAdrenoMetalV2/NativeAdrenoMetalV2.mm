@@ -4403,23 +4403,40 @@ static uint32_t nm_v2_cut_part(void) {
             char *end = nullptr;
             const unsigned long n = strtoul(e, &end, 10);
             if (*end) continue;
-            return n == 1u ? 4500u : n == 2u ? kNMV2CutMeasure : n >= 1000u && n <= 100000u ? (uint32_t)n : kNMV2CutOff;
+            const uint32_t part = n == 1u ? 4500u : n == 2u ? kNMV2CutMeasure : n >= 1000u && n <= 100000u ? (uint32_t)n : kNMV2CutOff;
+            os_log(OS_LOG_DEFAULT, "nmv2 cuts set by %{public}s: %{public}s, us per part %u", name, part == kNMV2CutOff ? "off" : part ? "on" : "only measured", part == kNMV2CutOff ? 0u : part);
+            return part;
         }
         return kNMV2CutOff;
     }();
     return sPart;
 }
+// Once a second, whether anything was cut or not: what became of the render passes since the last line. The first five say why the driver did not
+// even ask, `rows` that the depth lies in rows and the pass is only measured; then what the passes have, each on its own; then what kept a cut from its place.
+enum : uint32_t {
+    kNMV2CutPasses, kNMV2CutTwin, kNMV2CutParallel, kNMV2CutSamples, kNMV2CutLayers, kNMV2CutNoDevice, kNMV2CutRows,
+    kNMV2CutHasQuery, kNMV2CutHasStencil, kNMV2CutHasResolve, kNMV2CutCounting, kNMV2CutReads, kNMV2CutReasons
+};
+static const char *const kNMV2CutReasonNames[kNMV2CutReasons] = {
+    "passes", "twin", "parallel", "samples", "layers", "nodevice", "rows", "withquery", "withstencil", "withresolve", "counting", "reads"};
+static std::atomic<uint64_t> gNMV2CutReason[kNMV2CutReasons];
+static inline void nm_v2_cut_because(uint32_t why) { gNMV2CutReason[why].fetch_add(1ULL, std::memory_order_relaxed); }
 static void nm_v2_cut_note(NmV2Device *dev) {
 #if !NM_V2_HOST_TEST  // the test reads them
     static std::atomic<uint64_t> sSentAt{0ULL};
     const uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
     uint64_t sent = sSentAt.load(std::memory_order_relaxed);
     if (now - sent < 1000000000ULL || !sSentAt.compare_exchange_strong(sent, now, std::memory_order_relaxed)) return;
-    uint64_t n[9] = {};
-    nm_v2_cut_stats(dev, n);
-    os_log(OS_LOG_DEFAULT, "nmv2 cuts %llu measured %llu long %llu cut %llu cuts %llu refused %llu cutus %llu parts %llu partus %llu unseen %llu",
-           (unsigned long long)(now / 1000000ULL), (unsigned long long)n[0], (unsigned long long)n[1], (unsigned long long)n[2], (unsigned long long)n[3],
-           (unsigned long long)n[4], (unsigned long long)(n[5] / 1000ULL), (unsigned long long)n[6], (unsigned long long)(n[7] / 1000ULL), (unsigned long long)n[8]);
+    static const char *const kNames[13] = {"measured", "long", "cut", "cuts", "refused", "cutus", "parts", "partus", "unseen", "small", "first", "short", "whole"};
+    uint64_t n[13] = {};
+    if (dev) nm_v2_cut_stats(dev, n);
+    n[5] /= 1000ULL; n[7] /= 1000ULL;
+    char row[640];
+    int len = snprintf(row, sizeof row, "cuts %llu", (unsigned long long)(now / 1000000ULL));
+    for (uint32_t i = 0; i < 13u && len < (int)sizeof row; ++i) len += snprintf(row + len, sizeof row - (size_t)len, " %s %llu", kNames[i], (unsigned long long)n[i]);
+    for (uint32_t i = 0; i < kNMV2CutReasons && len < (int)sizeof row; ++i)
+        len += snprintf(row + len, sizeof row - (size_t)len, " %s %llu", kNMV2CutReasonNames[i], (unsigned long long)gNMV2CutReason[i].exchange(0ULL, std::memory_order_relaxed));
+    os_log(OS_LOG_DEFAULT, "nmv2 %{public}s", row);
 #else
     (void)dev;
 #endif
@@ -14148,7 +14165,7 @@ struct NMV2SingleSampleResolveCopy {
     BOOL _drop;             // NATIVE_METAL_DROP_HIDDEN and a pass it can follow
     uint32_t _dropPending;  // draws noted since the last draw that keeps them and that may be taken out
     uint32_t _base0Pass;    // its place in the batch, nm_v2_base0_on only
-    uint32_t _cutBase, _cutNext, _cuts;  // nm_v2_cut_part: the count of draws when the pass began, the next cut, and how many there are
+    uint32_t _cutBase, _cutNext, _cuts, _cutWaits;  // nm_v2_cut_part: the count of draws when the pass began, the next cut, how many there are, and the one that waits
     uint32_t _cutAt[kNMV2MaxCuts];
 }
 @property(copy, nullable) NSString *label;
@@ -32543,21 +32560,29 @@ static void nm_v2_copy_promoted_linear_to_ubwc(NMV2CommandBuffer *cb,
     enc->_fbDirtyFullRt = NO;
     enc->_fbDirtyMask = 0u;
     enc->_ended = NO;
-    enc->_cuts = enc->_cutNext = 0u;
-    if (nm_v2_cut_part() != kNMV2CutOff && !visBuf && !hasSepStencil && !resolveMask && !ssResolveCount && !enc->_twin && !enc->_ownsSlots &&
-        rp.sample_count <= 1u && renderArrayLen <= 1u) {
-        // A depth target in rows cannot be loaded again.
-        __unsafe_unretained NMV2Texture *dsTex = !rp.has_depth_stencil ? nil : depth0Tex ?: stencil0Tex;
-        const bool loads = !dsTex || dsTex->_layout == NM_LAYOUT_TILED_6_3 || dsTex->_layout == NM_LAYOUT_UBWC_4;
-        uint64_t formats = dsTex ? dsTex->_nmPixelFormat : 0u;
-        for (uint32_t ci = 0; ci < rp.color_count && ci < 8u; ++ci)
-            if (colorTextures[ci]) formats = formats * 1031u + colorTextures[ci]->_nmPixelFormat * 8u + colorTextures[ci]->_layout;
+    enc->_cuts = enc->_cutNext = enc->_cutWaits = 0u;
+    if (nm_v2_cut_part() != kNMV2CutOff) {
         NMV2DeviceState *cutSt = nm_v2_cb_device_state(self);
-        if (cutSt && cutSt->_dev) {
+        const uint32_t why = enc->_twin ? kNMV2CutTwin : enc->_ownsSlots ? kNMV2CutParallel : resolveMask || rp.sample_count > 1u ? kNMV2CutSamples :
+                             renderArrayLen > 1u ? kNMV2CutLayers : !cutSt || !cutSt->_dev ? kNMV2CutNoDevice : kNMV2CutPasses;
+        nm_v2_cut_because(kNMV2CutPasses);
+        if (why != kNMV2CutPasses) nm_v2_cut_because(why);
+        if (visBuf) nm_v2_cut_because(kNMV2CutHasQuery);
+        if (hasSepStencil) nm_v2_cut_because(kNMV2CutHasStencil);
+        if (ssResolveCount) nm_v2_cut_because(kNMV2CutHasResolve);  // copies after the pass, so in the last part
+        if (why == kNMV2CutPasses) {
+            // A depth or stencil target in rows cannot be loaded again.
+            __unsafe_unretained NMV2Texture *dsTex = !rp.has_depth_stencil ? nil : depth0Tex ?: stencil0Tex;
+            const auto tiled = [](__unsafe_unretained NMV2Texture *t) { return !t || t->_layout == NM_LAYOUT_TILED_6_3 || t->_layout == NM_LAYOUT_UBWC_4; };
+            const bool loads = tiled(dsTex) && (!hasSepStencil || tiled(stencil0Tex));
+            if (!loads) nm_v2_cut_because(kNMV2CutRows);
+            uint64_t formats = (dsTex ? dsTex->_nmPixelFormat : 0u) + (hasSepStencil ? 1000003u * (uint64_t)stencil0Tex->_nmPixelFormat : 0u);
+            for (uint32_t ci = 0; ci < rp.color_count && ci < 8u; ++ci)
+                if (colorTextures[ci]) formats = formats * 1031u + colorTextures[ci]->_nmPixelFormat * 8u + colorTextures[ci]->_layout;
             enc->_cutBase = _diagDrawCount;
             enc->_cuts = nm_v2_batch_plan_cuts(cutSt->_dev, _batch, formats, loads ? nm_v2_cut_part() : kNMV2CutMeasure, enc->_cutAt, kNMV2MaxCuts);
-            nm_v2_cut_note(cutSt->_dev);
         }
+        nm_v2_cut_note(cutSt ? cutSt->_dev : nullptr);
     }
     _diagLastRpW = rp.render_width;
     _diagLastRpH = rp.render_height;
@@ -40192,13 +40217,21 @@ extern "C" void nm_v2_host_test_refuse_draws(int count) { gNMV2TestRefuse = coun
 // submission finds what was drawn in memory, so nothing is left to wait for.
 - (void)_cutPass {
     if (_cutNext >= _cuts) return;
-    // From the first draw on that reads the target, or counts pixels, the rest stays together.
-    if (_ended || !_pipeline || _pipeline->_fsFbFetchMask || _visibilityMode != MTLVisibilityResultModeDisabled) {
+    // From the first draw on that reads the target the rest stays together.
+    if (_ended || !_pipeline || _pipeline->_fsFbFetchMask) {
+        if (_pipeline && _pipeline->_fsFbFetchMask) nm_v2_cut_because(kNMV2CutReads);
         _cuts = 0u;
         return;
     }
-    if (_cmdBuf->_diagDrawCount - _cutBase < _cutAt[_cutNext]) return;
-    ++_cutNext;
+    const uint32_t draws = _cmdBuf->_diagDrawCount - _cutBase;
+    if (draws < _cutAt[_cutNext]) return;
+    // While pixels are counted the cut waits. What became due meanwhile is one cut.
+    if (_visibilityMode != MTLVisibilityResultModeDisabled) {
+        if (_cutWaits != _cutNext + 1u) nm_v2_cut_because(kNMV2CutCounting);
+        _cutWaits = _cutNext + 1u;
+        return;
+    }
+    while (_cutNext < _cuts && _cutAt[_cutNext] <= draws) ++_cutNext;
     NMV2DeviceState *st = nm_v2_cb_device_state(_cmdBuf);
     if (!st || !st->_dev || (_pendingIndexedDrawCount > 0u && ![self _flushPendingIndexedDraws])) return;
     if (_drop) [self _dropKeep];
@@ -51409,7 +51442,11 @@ extern "C" BOOL nm_v2_host_test_split_pass(id<MTLRenderCommandEncoder> enc) {
     return nm_v2_batch_test_split_pass(e->_cmdBuf->_batch) == NM_V2_OK;
 }
 #endif
-extern "C" void nm_v2_host_test_cut_stats(id<MTLDevice> device, uint64_t out[9]) { nm_v2_cut_stats(nm_v2_state(device)->_dev, out); }
+extern "C" void nm_v2_host_test_cut_stats(id<MTLDevice> device, uint64_t out[13]) { nm_v2_cut_stats(nm_v2_state(device)->_dev, out); }
+extern "C" uint64_t nm_v2_host_test_cut_reason(const char *name) {  // and forgets it
+    for (uint32_t i = 0; i < kNMV2CutReasons; ++i) if (!strcmp(name, kNMV2CutReasonNames[i])) return gNMV2CutReason[i].exchange(0ULL);
+    return ~0ULL;
+}
 extern "C" uint32_t nm_v2_host_test_drop_mode(void) { return nm_v2_drop_mode(); }
 extern "C" uint64_t nm_v2_host_test_watched(id<MTLDevice> device) { return nm_v2_watch_count(nm_v2_state(device)->_dev); }
 extern "C" BOOL nm_v2_host_test_has_twin(id<MTLTexture> tex) { return nm_v2_twin_of(nm_v2_as_texture(tex)) != nil; }

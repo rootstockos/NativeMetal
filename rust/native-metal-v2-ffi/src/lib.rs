@@ -500,6 +500,10 @@ struct CutStats {
     commits: AtomicU64,
     commit_ns: AtomicU64,
     unsampled: AtomicU64,
+    small: AtomicU64,
+    first: AtomicU64,
+    short: AtomicU64,
+    whole: AtomicU64,
 }
 
 #[repr(C)]
@@ -11357,7 +11361,10 @@ pub unsafe extern "C" fn nm_v2_batch_plan_cuts(
         let (d, b) = unsafe { (&*dev, &*batch) };
         let Ok(mut c) = b.cut.lock() else { return 0 };
         let Ok(mut p) = b.plan.lock() else { return 0 };
-        let Some(look) = p.look_at_active_pass().filter(|l| l.pixels >= 1_000_000) else { return 0 };
+        let Some(look) = p.look_at_active_pass().filter(|l| l.pixels >= 1_000_000) else {
+            d.cut_stats.small.fetch_add(1, Ordering::Relaxed);
+            return 0;
+        };
         let same = look.kind ^ formats.wrapping_mul(0x9e37_79b9_7f4a_7c15);
         let nth = match c.kinds.iter_mut().find(|k| k.0 == same) {
             Some(k) => {
@@ -11371,7 +11378,17 @@ pub unsafe extern "C" fn nm_v2_batch_plan_cuts(
         };
         let kind = same.rotate_left(7).wrapping_add(u64::from(nth));
         p.watch_active_pass(kind);
-        let Some(cuts) = d.pass_costs.lock().ok().and_then(|costs| costs.cuts(kind, c.since, part_us as f32)) else { return 0 };
+        let Some(cuts) = d.pass_costs.lock().ok().and_then(|costs| costs.cuts(kind, c.since, part_us as f32)) else {
+            d.cut_stats.first.fetch_add(1, Ordering::Relaxed);
+            return 0;
+        };
+        if part_us == 0 {
+            // only measured
+        } else if !cuts.before && cuts.draws.is_empty() {
+            d.cut_stats.short.fetch_add(1, Ordering::Relaxed);
+        } else if !look.may_cut || c.parts.len() + 1 + cuts.draws.len() > 24 {
+            d.cut_stats.whole.fetch_add(1, Ordering::Relaxed);
+        }
         if part_us == 0 || !look.may_cut || c.parts.len() + 1 + cuts.draws.len() > 24 {
             c.since = cuts.rest.max(c.since);
             return 0;
@@ -11425,16 +11442,17 @@ pub extern "C" fn nm_v2_batch_cut_pass(dev: *mut NmV2Device, batch: *mut NmV2Com
 }
 
 /// Since the last call: passes measured, passes that were to be cut, passes that were, cuts, cuts that were refused, ns the cuts took,
-/// submissions of cut command buffers, ns these took, passes asked for that the GPU did not draw directly.
+/// submissions of cut command buffers, ns these took, passes asked for that the GPU did not draw directly. Then, of the passes asked for:
+/// too few pixels, none of this kind measured yet, short, long but not to be cut as they are.
 /// # Safety
-/// `out` has 9 entries.
+/// `out` has 13 entries.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nm_v2_cut_stats(dev: *mut NmV2Device, out: *mut u64) {
     if dev.is_null() || out.is_null() {
         return;
     }
     let s = &unsafe { &*dev }.cut_stats;
-    let all = [&s.measured, &s.long, &s.cut, &s.cuts, &s.refused, &s.cut_ns, &s.commits, &s.commit_ns, &s.unsampled];
+    let all = [&s.measured, &s.long, &s.cut, &s.cuts, &s.refused, &s.cut_ns, &s.commits, &s.commit_ns, &s.unsampled, &s.small, &s.first, &s.short, &s.whole];
     for (i, v) in all.into_iter().enumerate() {
         unsafe { out.add(i).write(v.swap(0, Ordering::Relaxed)) };
     }
@@ -14823,7 +14841,7 @@ mod tests {
             (rc, fence, n)
         };
         let stats = || {
-            let mut s = [0u64; 9];
+            let mut s = [0u64; 13];
             unsafe { nm_v2_cut_stats(dev, s.as_mut_ptr()) };
             s
         };
