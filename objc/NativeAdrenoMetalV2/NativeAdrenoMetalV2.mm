@@ -530,6 +530,25 @@ static inline uint64_t nm_v2_fence_wait_timeout_ns(void) {
 #define NM_V2_HAS_AIR_REFLECTION_TYPES 0
 #endif
 
+#if NM_V2_HOST_TEST
+// A GPU that takes as long as the test wants: with 1 it does not finish, with 0 it does, and a negative number is what every wait for it ends with.
+static std::mutex gNMV2HostGpuLock;
+static std::condition_variable gNMV2HostGpuChanged;
+static int32_t gNMV2HostGpuState = 0;
+extern "C" void nm_v2_host_test_gpu(int32_t state) {
+    { std::lock_guard<std::mutex> hold(gNMV2HostGpuLock); gNMV2HostGpuState = state; }
+    gNMV2HostGpuChanged.notify_all();
+}
+static int32_t nm_v2_host_wait_fence(NmV2Device *dev, uint64_t fence, uint64_t ns) {
+    if (fence) {
+        std::unique_lock<std::mutex> hold(gNMV2HostGpuLock);
+        if (!gNMV2HostGpuChanged.wait_for(hold, std::chrono::nanoseconds(std::min<uint64_t>(ns, 60000000000ULL)), [] { return gNMV2HostGpuState != 1; })) return NM_V2_ERR_TIMEOUT;
+        if (gNMV2HostGpuState < 0) return gNMV2HostGpuState;
+    }
+    return nm_v2_wait_fence(dev, fence, ns);
+}
+#define nm_v2_wait_fence nm_v2_host_wait_fence
+#endif
 #if NM_V2_HAS_AIR_CACHE || NM_V2_HAS_AIR_COMPILER || defined(NM_V2_HOST_TEST)
 static BOOL nm_v2_log_cache_enabled(void) {
     static BOOL sEnabled = NO;
@@ -4388,6 +4407,40 @@ static void nm_v2_repeat_note(const uint32_t *add) {
     int len = snprintf(row, sizeof row, "repeats %llu", (unsigned long long)(now / 1000000ULL));
     for (uint32_t i = 0; i < kNMV2RepeatCounts && len < (int)sizeof row; ++i) len += snprintf(row + len, sizeof row - (size_t)len, " %s %llu", kNMV2RepeatNames[i], (unsigned long long)out[i]);
     os_log(OS_LOG_DEFAULT, "nmv2 %{public}s", row);
+}
+// NATIVE_METAL_SURFACE_WAIT, in every process but the compositor and on unless it is 0: a command buffer in which the GPU writes an IOSurface counts as
+// scheduled (status, scheduled handlers, waitUntilScheduled, commitAndWaitUntilSubmitted) only when the GPU has finished it. At that moment programs hand the
+// surface to the compositor, and nothing else makes the compositor's work wait for theirs: it runs on the ring that goes first. commit does not wait, and the
+// queue's next command buffer is sent as before. Without it NATIVE_METAL_SURFACE_WAIT_DEFAULT decides, and without both it is on.
+static bool nm_v2_surface_wait(void) {
+    static const bool sOn = []() {
+        if (nm_v2_is_compositor_name(getprogname())) return false;
+        const char *by = "default";
+        bool on = true;
+        for (const char *name : {"NATIVE_METAL_SURFACE_WAIT", "NATIVE_METAL_SURFACE_WAIT_DEFAULT"}) {
+            const char *e = getenv(name);
+            if (!e || (e[0] != '0' && e[0] != '1') || e[1]) continue;
+            on = e[0] == '1';
+            by = name;
+            break;
+        }
+        os_log(OS_LOG_DEFAULT, "nmv2 surfaces are handed over when the GPU %{public}s, by %{public}s", on ? "has finished" : "has the work", by);
+        return on;
+    }();
+    return sOn;
+}
+// Who pays for it, at most once a second: command buffers held back, of them with scheduled handlers, and the threads that waited, of them the main thread.
+static struct { std::atomic<uint64_t> held, handlers, waits, us, longest, mainWaits, mainUs, sentAt; } gNmSurfaceWaits;
+static void nm_v2_surface_wait_log(void) {
+    auto &st = gNmSurfaceWaits;
+    const uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    uint64_t sent = st.sentAt.load(std::memory_order_relaxed);
+    if (now - sent < 1000000000ULL || !st.sentAt.compare_exchange_strong(sent, now, std::memory_order_relaxed)) return;
+    const auto take = [](std::atomic<uint64_t> &v) { return (unsigned long long)v.exchange(0ULL, std::memory_order_relaxed); };
+    const unsigned long long held = take(st.held), handlers = take(st.handlers), waits = take(st.waits), us = take(st.us), longest = take(st.longest),
+                             mainWaits = take(st.mainWaits), mainUs = take(st.mainUs);
+    os_log(OS_LOG_DEFAULT, "nmv2 surface waits %llu held %llu handlers %llu waits %llu us %llu longest %llu main %llu us %llu", (unsigned long long)(now / 1000000ULL), held,
+           handlers, waits, us, longest, mainWaits, mainUs);
 }
 // NATIVE_METAL_CUT_PASSES, in every process but the compositor and on unless it is 0: a render pass that is drawn directly and was long the last time goes to the GPU
 // in several submissions of about 4.5 ms, so that the screen's work gets in between: the GPU changes rings only there. A number from 1000 on is the
@@ -13861,6 +13914,8 @@ static std::unordered_map<std::string, NMV2ProfAgg> &nm_v2_prof_map(void) {
     const void *_resolvedCallbackQueuePtr;
     BOOL _submitDone;
     std::atomic<bool> _submitDoneAtomic;
+    std::atomic<bool> _held;          // nm_v2_surface_wait: sent, but not said to be scheduled yet. Set before _submitDone, cleared under NMV2_LOCK(self)
+    uint64_t _heldFence;              // whoever waits for it waits for this fence himself; 0: for the completion, which has more to do before the surface is right
     uint32_t _waitCondWaiters;
     uint64_t _watchedJob;             // nm_v2_watch_job_made's number, 0 when it has been given back
     BOOL _gpuFenceRetired;            // #510 F1: GPU fence + direct lease retired on _completionQueue
@@ -26321,6 +26376,7 @@ static constexpr NSUInteger kNMV2QueueOqScratchMaxIdle = 8u;
     cb->_lastDirectAccIdx[3] = SIZE_MAX;
     cb->_waitCond = [[NSCondition alloc] init];
     cb->_submitDoneAtomic.store(false, std::memory_order_relaxed);
+    cb->_held.store(false, std::memory_order_relaxed);
     cb->_directWaitState.store(0u, std::memory_order_relaxed);
     if (nm_v2_batch_create(st->_dev, &cb->_batch) != NM_V2_OK) {
         return nil;
@@ -26715,6 +26771,66 @@ static NMV2Texture *nm_v2_video_own(NMV2VideoStore *store) {
     _submitDoneAtomic.store(true, std::memory_order_release);
     if (_waitCondWaiters > 0u) [_waitCond broadcast];
     [_waitCond unlock];
+}
+// The command buffer is scheduled: its handlers run and its waiters go on. `held`: it was held back until now, and it does not matter who comes first.
+- (void)_publishScheduledOnQueue:(dispatch_queue_t)cbQ held:(BOOL)held {
+    BOOL needSchedDrainer = NO;
+    NMV2_LOCK(self) {
+        if (held) {
+            if (!_held.load(std::memory_order_relaxed)) return;
+            _held.store(false, std::memory_order_release);
+            if (_status == MTLCommandBufferStatusCommitted) _status = MTLCommandBufferStatusScheduled;
+            cbQ = _resolvedCallbackQueue;
+        }
+        _resolvedCallbackQueue = cbQ;
+        if (_scheduledHandlers.count == 0) {
+            _schedHandlersSealed = YES;
+            _schedDrainerActive = NO;
+            _schedDispatchInFlight = NO;
+        } else {
+            _schedDrainerActive = YES;
+            _schedDispatchInFlight = YES;
+            needSchedDrainer = YES;
+        }
+    }
+    if (needSchedDrainer) {
+        if (held) gNmSurfaceWaits.handlers.fetch_add(1u, std::memory_order_relaxed);
+        [self _markSubmitDoneWithQueue:cbQ];
+        [self _runScheduledDrainerOnQueue:cbQ];
+    } else {
+        // Fast path (99.9% of WindowServer/CA frames): zero scheduledHandlers -> mark done inline!
+        [self _markScheduledHandlersDoneWithQueue:cbQ];
+    }
+    if (held) nm_v2_surface_wait_log();
+}
+- (void)_holdUntil:(uint64_t)fence queue:(dispatch_queue_t)cbQ {
+    NMV2_LOCK(self) {
+        _resolvedCallbackQueue = cbQ;
+        _heldFence = fence;
+        _held.store(true, std::memory_order_release);
+    }
+    gNmSurfaceWaits.held.fetch_add(1u, std::memory_order_relaxed);
+    [self _markSubmitDoneWithQueue:cbQ];
+}
+// With _waitCond locked. YES: the thread waited for the GPU here, look again. A GPU that failed or does not answer in time lets it go on as well.
+- (BOOL)_waitHeldLocked {
+    if (!_submitDone || !_held.load(std::memory_order_acquire) || !_heldFence) return NO;
+    NMV2DeviceState *st = _deviceState ? _deviceState : nm_v2_state(_device);
+    [_waitCond unlock];
+    const uint64_t from = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    if (st && st->_dev) (void)nm_v2_wait_fence(st->_dev, _heldFence, nm_v2_fence_wait_timeout_ns());
+    const uint64_t us = (clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - from) / 1000ULL;
+    auto &all = gNmSurfaceWaits;
+    all.waits.fetch_add(1u, std::memory_order_relaxed);
+    all.us.fetch_add(us, std::memory_order_relaxed);
+    for (uint64_t was = all.longest.load(std::memory_order_relaxed); us > was && !all.longest.compare_exchange_weak(was, us, std::memory_order_relaxed);) {}
+    if (pthread_main_np() != 0) {
+        all.mainWaits.fetch_add(1u, std::memory_order_relaxed);
+        all.mainUs.fetch_add(us, std::memory_order_relaxed);
+    }
+    [self _publishScheduledOnQueue:nil held:YES];
+    [_waitCond lock];
+    return YES;
 }
 - (void)_markCompletionStatePublished {
     [_waitCond lock];
@@ -28178,6 +28294,9 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
                         committedDirectWriteId:committedDirectWriteId];
     }
 
+    // Whatever became of it, from here on nobody waits any more to hear that it was scheduled.
+    if (_held.load(std::memory_order_acquire)) [self _publishScheduledOnQueue:nil held:YES];
+
     NSArray<NMV2PendingPresent *> *presents = nil;
     NSArray<NMV2PendingEventOp *> *signals = nil;
     BOOL shouldPresent = NO;
@@ -28540,6 +28659,7 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
     BOOL allSubmittedFencesRetired = YES;
     BOOL tailReservationsHeld = NO;
     uint64_t tailDirectLeaseId = 0ULL;
+    uint64_t heldUntil = 0ULL;   // nm_v2_surface_wait: the command buffers that write an IOSurface count as scheduled from this fence on
 
     NMV2_LOCK(self) {
         _kernelStartTime = nm_v2_uptime_sec();
@@ -29046,6 +29166,7 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
                                 _diagMaxCsPvt, _diagMaxCsRegs);
             }
         }
+        if (commitRc == NM_V2_OK && nm_v2_surface_wait()) heldUntil = std::max(submittedFence, lastAsyncSegFence);
         NMV2_LOCK(self) {
             _committingTailBatch = NO;
             _tailCommitHasWrites = NO;
@@ -29064,7 +29185,7 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
                 _error = nm_make_error(commitRc, @"nm_v2_batch_commit failed");
             } else {
                 _fenceValue = submittedFence;
-                _status = MTLCommandBufferStatusScheduled;
+                _status = heldUntil && _hasExternalIosurfaceWrite ? MTLCommandBufferStatusCommitted : MTLCommandBufferStatusScheduled;
             }
         }
     }
@@ -29086,7 +29207,8 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
                 f->_kernelEndTime = leaderKEnd;
                 f->_gpuStartTime = leaderKEnd;
                 f->_fenceValue = leaderFence;
-                f->_status = leaderStatus;
+                f->_status = leaderStatus == MTLCommandBufferStatusError ? leaderStatus : heldUntil && f->_hasExternalIosurfaceWrite
+                                                                                               ? MTLCommandBufferStatusCommitted : MTLCommandBufferStatusScheduled;
                 if (leaderStatus == MTLCommandBufferStatusError && !f->_error) {
                     f->_error = leaderError ?: nm_make_error(commitRc, @"coalesced nm_v2_batch_commit failed");
                 }
@@ -29127,27 +29249,15 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
     // Fix one immutable callback queue per CB for both scheduled and completed phases so
     // concurrent/switched completionQueues still strictly order scheduled BEFORE completed!
     dispatch_queue_t cbQ = _queue ? ([_queue completionQueue] ?: _queue->_callbackQueue) : nil;
-    BOOL needSchedDrainer = NO;
-    NMV2_LOCK(self) {
-        _resolvedCallbackQueue = cbQ;
-        if (_scheduledHandlers.count == 0) {
-            _schedHandlersSealed = YES;
-            _schedDrainerActive = NO;
-            _schedDispatchInFlight = NO;
-        } else {
-            _schedDrainerActive = YES;
-            _schedDispatchInFlight = YES;
-            needSchedDrainer = YES;
-        }
-    }
-    if (needSchedDrainer) {
-        [self _markSubmitDoneWithQueue:cbQ];
-        [self _runScheduledDrainerOnQueue:cbQ];
-    } else {
-        // Fast path (99.9% of WindowServer/CA frames): zero scheduledHandlers -> mark done inline!
-        [self _markScheduledHandlersDoneWithQueue:cbQ];
-    }
+    // A surface whose picture the completion still has to bring there (a shadow) is only right after that.
+    const uint64_t heldFence = tailReservationsHeld || hasShadowedPresent ? 0ULL : heldUntil;
+    if (heldUntil && _hasExternalIosurfaceWrite) [self _holdUntil:heldFence queue:cbQ];
+    else [self _publishScheduledOnQueue:cbQ held:NO];
     for (NMV2CommandBuffer *f in coalescedFollowers) {
+        if (heldUntil && f->_hasExternalIosurfaceWrite) {
+            [f _holdUntil:heldFence queue:cbQ];
+            continue;
+        }
         NMV2_LOCK(f) {
             f->_resolvedCallbackQueue = cbQ;
             f->_schedHandlersSealed = YES;
@@ -30937,10 +31047,12 @@ static NSArray<id<MTLComputePipelineState>> *nm_v2_xr_pipelines(id<MTLDevice> de
     // MTLCommandBufferSPI commitAndWaitUntilSubmitted guarantees kernel submission (`_submitDone`),
     // NOT completion of async `addScheduledHandler:` callbacks on `_callbackQueue`. Fast-path returns
     // immediately on inline submit without locking `_waitCond` or sleeping in `__psynch_cvwait`.
-    if (!_submitDoneAtomic.load(std::memory_order_acquire)) {
+    // A surface may be handed over after it as well (nm_v2_surface_wait).
+    if (!_submitDoneAtomic.load(std::memory_order_acquire) || _held.load(std::memory_order_acquire)) {
         [self _ensureSubmittedIfOnSubmitQueue];
         [_waitCond lock];
-        while (!_submitDone) {
+        while (!_submitDone || _held.load(std::memory_order_acquire)) {
+            if ([self _waitHeldLocked]) continue;
             _waitCondWaiters += 1u;
             [_waitCond wait];
             _waitCondWaiters -= 1u;
@@ -31039,8 +31151,9 @@ static NSArray<id<MTLComputePipelineState>> *nm_v2_xr_pipelines(id<MTLDevice> de
     const BOOL onPresentQ = (st && dispatch_get_specific(&kNMV2PresentQueueKey) == (__bridge void *)st);
     [_waitCond lock];
     for (;;) {
+        if ([self _waitHeldLocked]) continue;
         const BOOL reentrant = [self _isOccupyingCallbackQueueLocked];
-        if ((reentrant || onPresentQ) ? _submitDone : _scheduledHandlersDone) {
+        if ((reentrant || onPresentQ) ? _submitDone && !_held.load(std::memory_order_acquire) : _scheduledHandlersDone) {
             break;
         }
         _waitCondWaiters += 1u;
