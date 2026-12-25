@@ -11555,6 +11555,70 @@ static inline BOOL nm_v2_fp_tracking_active(const NMV2FramePacingAPI **outApi) {
     return YES;
 }
 
+// NATIVE_METAL_LOG_COMPILES=1, in any process: a line in the unified log for every pipeline that is made,
+//   compile <uptime ms at the start> <us> <what> <who> cold <n> <us> hit <n> join <n> <pipeline>: <functions>; compiled <functions>
+// what: render, compute, dispatch (another version of a compute pipeline, made while a dispatch is encoded) or function (one with constant values; only
+// if a shader was compiled or loaded for it). who: main or waits (the main thread or another one is held up as long as this takes), async (nobody is).
+// cold: shaders that were compiled, and the time of that alone. hit: taken from a cache on the disk or in the bundle. join: waited for another thread
+// that was compiling the same one. None of the three: everything was in memory already.
+static bool nm_v2_log_compiles(void) {
+    static const bool sOn = []() { const char *e = getenv("NATIVE_METAL_LOG_COMPILES"); return e && e[0] == '1' && !e[1]; }();
+    return sOn;
+}
+static thread_local bool tNMV2CompileAsync;
+#if NM_V2_HOST_TEST
+static std::mutex gNMV2CompileRowsLock;
+static std::vector<std::string> gNMV2CompileRows;
+extern "C" NSArray<NSString *> *nm_v2_host_test_compile_rows(void) {
+    std::lock_guard<std::mutex> hold(gNMV2CompileRowsLock);
+    NSMutableArray *rows = [NSMutableArray array];
+    for (const std::string &r : gNMV2CompileRows) [rows addObject:@(r.c_str())];
+    gNMV2CompileRows.clear();
+    return rows;
+}
+#endif
+struct NMV2CompileNote;
+static thread_local NMV2CompileNote *tNMV2Compile;
+struct NMV2CompileNote {
+    const char *what;
+    uint64_t start = 0u, coldNs = 0u;
+    uint32_t cold = 0u, hit = 0u, join = 0u;
+    std::string names, compiled;
+    explicit NMV2CompileNote(const char *w) : what(w) {
+        if (__builtin_expect(!nm_v2_log_compiles(), 1) || tNMV2Compile) return;  // one inside another belongs to that
+        start = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+        tNMV2Compile = this;
+    }
+    NMV2CompileNote(const NMV2CompileNote &) = delete;
+    NMV2CompileNote &operator=(const NMV2CompileNote &) = delete;
+    bool on() const { return start != 0u; }
+    static void add(std::string &to, NSString *name) {
+        if (to.size() > 300u) return;
+        if (!to.empty()) to += ' ';
+        to += name.length ? std::string(name.UTF8String ?: "?").substr(0, 90) : "-";
+    }
+    void compiledOne(const char *name, uint64_t ns) {
+        cold += 1u;
+        coldNs += ns;
+        if (compiled.size() < 300u) compiled += " " + std::string(name ?: "?").substr(0, 90);
+    }
+    ~NMV2CompileNote() {
+        if (!on()) return;
+        tNMV2Compile = nullptr;
+        if (!strcmp(what, "function") && !cold && !hit && !join) return;
+        const uint64_t us = (clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - start) / 1000u;
+        char row[960];
+        snprintf(row, sizeof row, "compile %llu %llu %s %s cold %u %llu hit %u join %u %s%s%s", (unsigned long long)(start / 1000000u), (unsigned long long)us, what,
+                 tNMV2CompileAsync ? "async" : pthread_main_np() ? "main" : "waits", cold, (unsigned long long)(coldNs / 1000u), hit, join, names.c_str(),
+                 cold ? "; compiled" : "", compiled.c_str());
+#if NM_V2_HOST_TEST
+        std::lock_guard<std::mutex> hold(gNMV2CompileRowsLock);
+        gNMV2CompileRows.push_back(row);
+#endif
+        os_log(nm_v2_os_log(), "nmv2 %{public}s", row);
+    }
+};
+
 // Queue for the compile work of the asynchronous library / function / pipeline creation methods
 // (`...completionHandler:`): the global queue at the caller's QoS, capped at USER_INITIATED, as Metal keeps
 // the caller's QoS when it forwards a request to the compiler service. A background or utility caller's
@@ -11575,6 +11639,14 @@ static dispatch_queue_t nm_v2_async_compile_queue(void) {
 // overcommit when >N async compiles are queued).
 static void nm_v2_dispatch_async_compile(dispatch_block_t block) {
     if (!block) return;
+    if (__builtin_expect(nm_v2_log_compiles(), 0)) {
+        dispatch_async(nm_v2_async_compile_queue(), ^{
+            tNMV2CompileAsync = true;
+            block();
+            tNMV2CompileAsync = false;
+        });
+        return;
+    }
     dispatch_async(nm_v2_async_compile_queue(), [block copy]);
 }
 
@@ -21829,9 +21901,10 @@ static BOOL nm_v2_compile_air_function_ex(NMV2DeviceState *st, NMV2Function *fn,
                 }
             }
         }
+        NMV2CompileNote *const note = tNMV2Compile;
         if (!cacheHit) {
             sAirCacheColdMisses.fetch_add(1u, std::memory_order_relaxed);
-        }
+        } else if (__builtin_expect(note != nullptr, 0)) note->hit += 1u;
         {
             const uint32_t q = sAirCacheTotalQueries.fetch_add(1u, std::memory_order_relaxed) + 1u;
             if (q == 1u || (q & 31u) == 0u) {
@@ -21873,6 +21946,7 @@ static BOOL nm_v2_compile_air_function_ex(NMV2DeviceState *st, NMV2Function *fn,
                 }
 
                 if (isWaiter && inFlight) {
+                    if (__builtin_expect(note != nullptr, 0)) note->join += 1u;
                     std::unique_lock<std::mutex> wlk(inFlight->mu);
                     inFlight->cv.wait(wlk, [&]() { return inFlight->done; });
                     ast = inFlight->status;
@@ -21882,9 +21956,11 @@ static BOOL nm_v2_compile_air_function_ex(NMV2DeviceState *st, NMV2Function *fn,
                         compiled.error_detail_utf8 = strdup(inFlight->result.error_detail_utf8);
                     }
                 } else {
+                    const uint64_t from = __builtin_expect(note != nullptr, 0) ? clock_gettime_nsec_np(CLOCK_UPTIME_RAW) : 0u;
                     std::shared_ptr<NmAirCompiler> comp = [st _acquireAirCompiler];
                     if (comp) {
                         ast = nm_air_compile(comp.get(), &req, &compiled);
+                        if (from) note->compiledOne(req.function_name, clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - from);
                         [st _releaseAirCompiler:std::move(comp)];
                     } else {
                         ast = NM_AIR_ERR_BACKEND_UNAVAILABLE;
@@ -24328,6 +24404,8 @@ static NSError *nm_make_library_error(MTLLibraryError code, NSString *msg) {
         return nil;
     }
 #if NM_V2_HAS_AIR_COMPILER
+    NMV2CompileNote note("function");
+    if (note.on()) NMV2CompileNote::add(note.names, functionName);
     NMV2DeviceState *st = nm_v2_state(_device);
     NMV2Function *fn = [[NMV2Function alloc] init];
     fn->_device = _device;
@@ -49216,6 +49294,12 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
                                                      uboSpecOffsets:(const uint32_t *)uboSpecOffsets
                                                       uboSpecValues:(const uint32_t *)uboSpecValues
                                                               error:(NSError **)error {
+    NMV2CompileNote note(localSizeOverride || globalAddrBufferMask || uboSpecCount ? "dispatch" : "compute");
+    if (note.on()) {
+        NMV2CompileNote::add(note.names, label);
+        note.names += ':';
+        NMV2CompileNote::add(note.names, computeFunction.name);
+    }
     NMV2DeviceState *st = nm_v2_state(self);
     if (!st || !st->_dev) {
         if (error) *error = nm_make_error(NM_V2_ERR_BACKEND, @"device unavailable");
@@ -49647,6 +49731,13 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
 - (id<MTLRenderPipelineState>)newRenderPipelineStateWithDescriptor:(MTLRenderPipelineDescriptor *)descriptor
                                                              error:(NSError **)error {
     NM_CPUPROF_SCOPE(kNmProfNewPSO);
+    NMV2CompileNote note("render");
+    if (note.on() && descriptor) {
+        NMV2CompileNote::add(note.names, descriptor.label);
+        note.names += ':';
+        NMV2CompileNote::add(note.names, descriptor.vertexFunction.name);
+        NMV2CompileNote::add(note.names, descriptor.fragmentFunction.name);
+    }
     NMV2DeviceState *st = nm_v2_state(self);
     if (!st || !st->_dev) {
         if (error) *error = nm_make_error(NM_V2_ERR_BACKEND, @"device unavailable");
