@@ -33821,7 +33821,11 @@ static BOOL nm_v2_blit_level_geometry(NMV2Texture *t, NSUInteger level, NSUInteg
          sFmtFast == NM_FMT_DEPTH32_FLOAT_STENCIL8 || dFmtFast == NM_FMT_DEPTH32_FLOAT_STENCIL8 ||
          nm_v2_is_bc_format(sFmtFast) != 0u || nm_v2_is_bc_format(dFmtFast) != 0u);
 
-    if (isMsaaOrDsCopy && !d->_gpuReadOnly &&
+    // The next way copies a whole layer, the one after it a whole texture. Smaller levels are part of both, and nobody asked for them: blocks then take the
+    // way for rectangles.
+    const BOOL blocksWithLevels =
+        nm_v2_is_bc_format(sFmtFast) != 0u && (s->_desc.mipmapLevelCount > 1 || d->_desc.mipmapLevelCount > 1);
+    if (isMsaaOrDsCopy && !blocksWithLevels && !d->_gpuReadOnly &&
         sourceLevel == 0 && destinationLevel == 0 &&
         sourceOrigin.x == 0 && sourceOrigin.y == 0 && sourceOrigin.z == 0 &&
         destinationOrigin.x == 0 && destinationOrigin.y == 0 && destinationOrigin.z == 0 &&
@@ -33866,7 +33870,8 @@ static BOOL nm_v2_blit_level_geometry(NMV2Texture *t, NSUInteger level, NSUInteg
     const BOOL dstDirectOk =
         !d->_parentTexture ||
         (d->_layout == NM_LAYOUT_UBWC_4 && d->_ubwcFlagVa != 0ULL && d->_ubwcPixelVa != 0ULL);
-    if (isFullLevel0Slice0 && !d->_gpuReadOnly && srcDirectOk && dstDirectOk) {
+    // Blocks that got here have other room at the end or between their rows in the two textures: also rectangles.
+    if (isFullLevel0Slice0 && nm_v2_is_bc_format(sFmtFast) == 0u && !d->_gpuReadOnly && srcDirectOk && dstDirectOk) {
         if (isMsaaOrDsCopy) {
             nm_v2_diag_logf("copyFromTexture DS/MSAA mismatch s=(fmt=%u lay=%u %lux%lu samp=%lu sz=%llu) d=(fmt=%u lay=%u %lux%lu samp=%lu sz=%llu)",
                             sFmtFast, s->_layout, (unsigned long)s->_desc.width, (unsigned long)s->_desc.height, (unsigned long)sSamples, (unsigned long long)s->_res.size_bytes,
