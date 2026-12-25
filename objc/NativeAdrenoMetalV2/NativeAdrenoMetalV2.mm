@@ -11843,10 +11843,12 @@ struct NMV2XrUse {
 };
 // Video pictures. Apple's GPUs return RGB for the private formats from 500 on: the range follows the code of the surface ('420v' or '420f'), the matrix
 // its IOSurfaceYCbCrMatrix at the time the texture is made. This GPU would hand out Y, Cb and Cr, and a program that shows them as red, green and blue
-// gets white as salmon and black as dark green. So a compute shader makes an RGB picture from the planes, before the first pass of a command
+// gets white as salmon and black as dark green. So the driver makes an RGB picture from the planes, before the first pass of a command
 // buffer that binds the texture, and that picture is bound instead. It is true for this one command buffer: the next one makes it again, so a new frame
 // in the same surface is always seen, whoever wrote it. The memory goes back to a small pool when the command buffer is done. Not seen: a frame that the
 // same command buffer writes after it has bound the texture for the first time.
+// The picture is drawn, in a pass of the driver's own. A compute shader does the same, but it cannot write compressed memory, and on the Adreno 810 that
+// made it four times as slow. It is still there for a draw that cannot be recorded, and for NATIVE_METAL_VIDEO_DRAW=0.
 // Through an argument buffer the texture has one address for its whole life, and then a picture of its own; useResource: brings it up to date.
 // R8 and RG8 textures of a plane, and 240 and 241, give what lies in memory, as they do on Apple's GPUs.
 // NATIVE_METAL_VIDEO_RGB=0: Y, Cb and Cr, as before.
@@ -11857,6 +11859,7 @@ struct NMV2XrUse {
     NMV2VideoNumbers _numbers;
     uint32_t _width, _height;
     MTLPixelFormat _format;   // of the picture
+    id<MTLRenderPipelineState> _draw;  // nil: the compute shader makes the pictures
 }
 @end
 struct NMV2VideoUse {
@@ -14002,6 +14005,7 @@ static std::unordered_map<std::string, NMV2ProfAgg> &nm_v2_prof_map(void) {
     BOOL _passTsOff;
     std::unique_ptr<NMV2PassMarks> _passTsMarks;
     uint64_t _passWhat;
+    BOOL _ownPass;  // the pass that begins now is the driver's: nothing in it is left out, and it is not cut
     BOOL _fpTracked;
     std::atomic<uint8_t> _directWaitState; // 0=idle, 1=armed, 2=claimed
     uint64_t _directWaitFence;
@@ -26510,7 +26514,7 @@ static NMV2VideoLease *nm_v2_create_video_lease(NSArray *objects) NS_RETURNS_RET
 }
 
 static struct {
-    std::atomic<uint32_t> made, refused, converted, pictures, handles, without;
+    std::atomic<uint32_t> made, refused, converted, shader, pictures, handles, without;
     std::atomic<uint64_t> pixels, bytes;
 } gNmVideoStats;
 static void nm_v2_video_log(void) {
@@ -26520,9 +26524,10 @@ static void nm_v2_video_log(void) {
     if (now - at < 5000000000ULL || !sLoggedAt.compare_exchange_strong(at, now)) return;
     auto &st = gNmVideoStats;
     char row[128];
-    // Textures made so far; conversions since the last line; pictures that exist, and their memory; what had to do without its picture.
-    snprintf(row, sizeof row, "video tex%u no%u rgb%u/%uMp pic%u/%uMB h%u without%u", st.made.load(), st.refused.load(), st.converted.exchange(0u),
-             (unsigned)(st.pixels.exchange(0u) / 1000000u), st.pictures.load(), (unsigned)(st.bytes.load() >> 20), st.handles.load(), st.without.load());
+    // Textures made so far; conversions since the last line; pictures that exist, and their memory; what had to do without its picture; conversions by the
+    // compute shader since the last line.
+    snprintf(row, sizeof row, "video tex%u no%u rgb%u/%uMp pic%u/%uMB h%u without%u cs%u", st.made.load(), st.refused.load(), st.converted.exchange(0u),
+             (unsigned)(st.pixels.exchange(0u) / 1000000u), st.pictures.load(), (unsigned)(st.bytes.load() >> 20), st.handles.load(), st.without.load(), st.shader.exchange(0u));
     os_log(nm_v2_os_log(), "nmv2 %{public}s", row);
     nm_v2_table_row(row);
 }
@@ -26533,32 +26538,57 @@ static void nm_v2_video_without(NMV2VideoStore *store, const char *what) {
 }
 #if NM_V2_HOST_TEST
 extern "C" { id<MTLComputePipelineState> nm_v2_host_test_video_pipeline[2] = {nil, nil}; }
-extern "C" { uint32_t nm_v2_host_test_video_fail = 0u; }  // 1: no memory for a picture, 2: the shader cannot be recorded
+extern "C" { id<MTLRenderPipelineState> nm_v2_host_test_video_draw[4] = {nil, nil, nil, nil}; }
+extern "C" { uint32_t nm_v2_host_test_video_fail = 0u; }  // 1: no memory for a picture, 2: no shader can be recorded, 4: the draw cannot, 8: it is left out without an error
 extern "C" void nm_v2_host_test_video(uint32_t *pictures, uint64_t *bytes) { *pictures = gNmVideoStats.pictures.load(); *bytes = gNmVideoStats.bytes.load(); }
 #endif
-// The shader for two planes, and the one for `pairs` of bytes. nil: they do not compile, and the textures are what they were before.
+// Makes a pipeline once for a device. nil: it does not compile.
+static id nm_v2_video_once(id<MTLDevice> device, const void *key, id (^make)(id<MTLLibrary> library, NSError **error)) {
+    static NMV2Lock sLock;
+    id made = nil;
+    NMV2_LOCK_RAW(sLock) {
+        made = objc_getAssociatedObject(device, key);
+        if (!made) {
+            NSError *error = nil;
+            dispatch_data_t data = dispatch_data_create(kNMV2Video, sizeof kNMV2Video, nil, DISPATCH_DATA_DESTRUCTOR_DEFAULT);
+            id<MTLLibrary> library = [device newLibraryWithData:data error:&error];
+            made = library ? make(library, &error) : nil;
+            if (!made) {
+                nm_v2_oslog_err("a shader for video pictures does not compile: %.200s", error.localizedDescription.UTF8String ?: "?");
+                made = [NSNull null];
+            }
+            objc_setAssociatedObject(device, key, made, OBJC_ASSOCIATION_RETAIN);
+        }
+    }
+    return made == [NSNull null] ? nil : made;
+}
+// The compute shader for two planes, and the one for `pairs` of bytes.
 static id<MTLComputePipelineState> nm_v2_video_pipeline(id<MTLDevice> device, bool pairs) {
 #if NM_V2_HOST_TEST
     return nm_v2_host_test_video_pipeline[pairs];
 #endif
     static const char kKey[2] = {0, 0};
-    static NMV2Lock sLock;
-    id made = nil;
-    NMV2_LOCK_RAW(sLock) {
-        made = objc_getAssociatedObject(device, &kKey[pairs]);
-        if (!made) {
-            NSError *error = nil;
-            dispatch_data_t data = dispatch_data_create(kNMV2Video, sizeof kNMV2Video, nil, DISPATCH_DATA_DESTRUCTOR_DEFAULT);
-            id<MTLFunction> f = [[device newLibraryWithData:data error:&error] newFunctionWithName:pairs ? @"video_pairs" : @"video_planes"];
-            made = f ? [device newComputePipelineStateWithFunction:f error:&error] : nil;
-            if (!made) {
-                nm_v2_oslog_err("a shader for video pictures does not compile: %.200s", error.localizedDescription.UTF8String ?: "?");
-                made = [NSNull null];
-            }
-            objc_setAssociatedObject(device, &kKey[pairs], made, OBJC_ASSOCIATION_RETAIN);
-        }
-    }
-    return made == [NSNull null] ? nil : made;
+    return nm_v2_video_once(device, &kKey[pairs], ^id(id<MTLLibrary> library, NSError **error) {
+        id<MTLFunction> f = [library newFunctionWithName:pairs ? @"video_pairs" : @"video_planes"];
+        return f ? [device newComputePipelineStateWithFunction:f error:error] : nil;
+    });
+}
+// The same as a draw. nil also if that is switched off.
+static id<MTLRenderPipelineState> nm_v2_video_draw(id<MTLDevice> device, bool pairs, MTLPixelFormat format) {
+    static const bool sOff = [] { const char *e = getenv("NATIVE_METAL_VIDEO_DRAW"); return e && e[0] == '0'; }();
+    if (sOff) return nil;
+    const uint32_t which = (pairs ? 1u : 0u) + (format == MTLPixelFormatRGB10A2Unorm ? 2u : 0u);
+#if NM_V2_HOST_TEST
+    return nm_v2_host_test_video_draw[which];
+#endif
+    static const char kKey[4] = {0, 0, 0, 0};
+    return nm_v2_video_once(device, &kKey[which], ^id(id<MTLLibrary> library, NSError **error) {
+        MTLRenderPipelineDescriptor *d = [[MTLRenderPipelineDescriptor alloc] init];
+        d.vertexFunction = [library newFunctionWithName:@"video_corners"];
+        d.fragmentFunction = [library newFunctionWithName:pairs ? @"video_pairs_drawn" : @"video_planes_drawn"];
+        d.colorAttachments[0].pixelFormat = format;
+        return d.vertexFunction && d.fragmentFunction ? [device newRenderPipelineStateWithDescriptor:d error:error] : nil;
+    });
 }
 // A picture for one command buffer, which keeps the lease until the GPU is done. Then the picture waits for the next one of its size, at most three do,
 // and none once the last video texture of the process is gone.
@@ -26593,33 +26623,35 @@ static void nm_v2_video_count(NMV2Texture *picture, bool more) {
     if (drop) nm_v2_video_count(drop, false);
 }
 @end
-static NMV2Texture *nm_v2_video_new_picture(id<MTLDevice> device, NMV2VideoStore *store) {
+// `drawn`: into by a pass. A shader must not write it then, or it would not be compressed.
+static NMV2Texture *nm_v2_video_new_picture(id<MTLDevice> device, NMV2VideoStore *store, bool drawn) {
 #if NM_V2_HOST_TEST
     if (nm_v2_host_test_video_fail & 1u) return nil;
 #endif
     MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:store->_format width:store->_width height:store->_height mipmapped:NO];
     d.storageMode = MTLStorageModePrivate;
-    d.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
+    d.usage = MTLTextureUsageShaderRead | (drawn ? MTLTextureUsageRenderTarget : MTLTextureUsageShaderWrite);
     NMV2Texture *t = (NMV2Texture *)[device newTextureWithDescriptor:d];
     if (t) nm_v2_video_count(t, true);
     return t;
 }
-static NMV2PictureLease *nm_v2_video_lease(id<MTLDevice> device, NMV2VideoStore *store) {
+static NMV2PictureLease *nm_v2_video_lease(id<MTLDevice> device, NMV2VideoStore *store, bool drawn) {
     NMV2PictureLease *lease = [[NMV2PictureLease alloc] init];
     NMV2_LOCK_RAW(gNmVideoPoolLock) {
         for (NSUInteger i = gNmVideoPool.count; i-- > 0u && !lease->_picture;) {
             NMV2Texture *t = gNmVideoPool[i];
-            if (t->_device != device || t->_desc.pixelFormat != store->_format || t->_desc.width != store->_width || t->_desc.height != store->_height) continue;
+            if (t->_device != device || t->_desc.pixelFormat != store->_format || t->_desc.width != store->_width || t->_desc.height != store->_height ||
+                !(t->_desc.usage & MTLTextureUsageRenderTarget) == drawn) continue;
             lease->_picture = t;
             [gNmVideoPool removeObjectAtIndex:i];
         }
     }
-    if (!lease->_picture) lease->_picture = nm_v2_video_new_picture(device, store);
+    if (!lease->_picture) lease->_picture = nm_v2_video_new_picture(device, store, drawn);
     return lease->_picture ? lease : nil;
 }
 static NMV2Texture *nm_v2_video_own(NMV2VideoStore *store) {
     NMV2_LOCK_RAW(gNmVideoPoolLock) {
-        if (!store->_own && (store->_own = nm_v2_video_new_picture(store->_planes[0]->_device, store))) gNmVideoStats.handles.fetch_add(1u);
+        if (!store->_own && (store->_own = nm_v2_video_new_picture(store->_planes[0]->_device, store, store->_draw != nil))) gNmVideoStats.handles.fetch_add(1u);
     }
     return store->_own;
 }
@@ -30648,7 +30680,47 @@ static NSArray<id<MTLComputePipelineState>> *nm_v2_xr_pipelines(id<MTLDevice> de
     NMV2XrStore *store = nm_v2_xr_of(tex, &which);
     return store ? [self _xrStore:store which:which as:use all:all] : NO;
 }
-// The RGB picture that stands for a video texture in this command buffer, nil for any other texture. While a pass is open, the shader goes before that
+// Makes the picture of a video texture with a draw. NO: it could not be recorded.
+- (BOOL)_videoDraw:(NMV2VideoStore *)store into:(NMV2Texture *)picture {
+    MTLRenderPassDescriptor *d = [MTLRenderPassDescriptor renderPassDescriptor];
+    d.colorAttachments[0].texture = (id<MTLTexture>)picture;
+    d.colorAttachments[0].loadAction = MTLLoadActionDontCare;
+    d.colorAttachments[0].storeAction = MTLStoreActionStore;
+    // A program's pass may be open around this one. It counts its draws, and a mark for the time of a pass must not come between its two.
+    const uint32_t draws = _diagDrawCount, last[4] = {_diagLastRpW, _diagLastRpH, _diagLastRpMrt, _diagLastRpLay};
+    const BOOL noMarks = _passTsOff;
+    _passTsOff = _ownPass = YES;
+    NMV2RenderCommandEncoder *e = (NMV2RenderCommandEncoder *)[self renderCommandEncoderWithDescriptor:d];
+    _ownPass = NO;
+    [e setRenderPipelineState:store->_draw];
+    [e setFragmentTexture:(id<MTLTexture>)store->_planes[0] atIndex:0];
+    if (store->_planes[1]) [e setFragmentTexture:(id<MTLTexture>)store->_planes[1] atIndex:1];
+    [e setFragmentBytes:&store->_numbers length:sizeof store->_numbers atIndex:0];
+#if NM_V2_HOST_TEST
+    if (!(nm_v2_host_test_video_fail & 8u))
+#endif
+    [e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+    [e endEncoding];
+    const BOOL drawn = _diagDrawCount == draws + 1u;
+    _passTsOff = noMarks;
+    _diagDrawCount = draws;
+    _diagLastRpW = last[0]; _diagLastRpH = last[1]; _diagLastRpMrt = last[2]; _diagLastRpLay = last[3];
+    return drawn;
+}
+// The same with the compute shader.
+- (void)_videoCompute:(NMV2VideoStore *)store pipeline:(id<MTLComputePipelineState>)pipeline into:(NMV2Texture *)picture {
+    NMV2ComputeCommandEncoder *e = [[NMV2ComputeCommandEncoder alloc] init];
+    e->_cmdBuf = self;
+    e->_dispatchType = MTLDispatchTypeSerial;
+    e->_csBindlessDirty = YES;
+    [e setComputePipelineState:pipeline];
+    [e setTexture:(id<MTLTexture>)store->_planes[0] atIndex:0];
+    if (store->_planes[1]) [e setTexture:(id<MTLTexture>)store->_planes[1] atIndex:1];
+    [e setTexture:(id<MTLTexture>)picture atIndex:2];
+    [e setBytes:&store->_numbers length:sizeof store->_numbers atIndex:0];
+    [e dispatchThreads:MTLSizeMake(store->_width, store->_height, 1) threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
+}
+// The RGB picture that stands for a video texture in this command buffer, nil for any other texture. While a pass is open, it is made before that
 // pass. `made`: something was recorded just now, and a compute encoder that is open has to bind its state again.
 // If there is no picture, a shader gets the plane with Y as a grey one, and an argument buffer keeps what it has.
 - (NMV2Texture *)_videoPicture:(NMV2Texture *)tex own:(BOOL)own made:(BOOL *)made {
@@ -30658,44 +30730,44 @@ static NSArray<id<MTLComputePipelineState>> *nm_v2_xr_pipelines(id<MTLDevice> de
     bool known = false;
     for (const NMV2VideoUse &u : _videoUses) if (u.store == store && u.own == (bool)own) { picture = u.picture; known = true; }
     if (!known) {
-        NMV2PictureLease *lease = nil;
-        if (own) picture = nm_v2_video_own(store);
-        else if ((lease = nm_v2_video_lease(_device, store))) picture = lease->_picture;
-        id<MTLComputePipelineState> pipeline = picture ? nm_v2_video_pipeline(_device, !store->_planes[1]) : nil;
+        const char *why = nullptr;
         const BOOL aside = _inRenderPass;
-        const char *why = !picture ? "no memory for the picture" : !pipeline ? "no shader" : nullptr;
-        if (!why && aside && nm_v2_batch_aside(_batch, 0u) != NM_V2_OK) why = "no place before the pass";
-        if (!why) {
+        // First the draw. The compute shader needs a picture of another kind, which the one for argument buffers cannot become.
+        for (bool drawn : {true, false}) {
+            if (drawn ? !store->_draw : own && store->_draw) continue;
+            why = nullptr;
+            NMV2PictureLease *lease = nil;
+            if (own) picture = nm_v2_video_own(store);
+            else picture = (lease = nm_v2_video_lease(_device, store, drawn)) ? lease->_picture : nil;
+            id<MTLComputePipelineState> pipeline = picture && !drawn ? nm_v2_video_pipeline(_device, !store->_planes[1]) : nil;
+            if (!picture) why = "no memory for the picture";
+            else if (!drawn && !pipeline) why = "no shader";
+            else if (aside && nm_v2_batch_aside(_batch, 0u) != NM_V2_OK) why = "no place before the pass";
+            if (why) continue;
             NSError *before = nil;
             NMV2_LOCK(self) {  // until the GPU is done
                 [_retainedObjects addObject:store];
                 if (lease) [_retainedObjects addObject:lease];
                 before = _error;
             }
-            _inRenderPass = NO;
-            NMV2ComputeCommandEncoder *e = [[NMV2ComputeCommandEncoder alloc] init];
-            e->_cmdBuf = self;
-            e->_dispatchType = MTLDispatchTypeSerial;
-            e->_csBindlessDirty = YES;
-            [e setComputePipelineState:pipeline];
-            [e setTexture:(id<MTLTexture>)store->_planes[0] atIndex:0];
-            if (store->_planes[1]) [e setTexture:(id<MTLTexture>)store->_planes[1] atIndex:1];
-            [e setTexture:(id<MTLTexture>)picture atIndex:2];
-            [e setBytes:&store->_numbers length:sizeof store->_numbers atIndex:0];
-            [e dispatchThreads:MTLSizeMake(store->_width, store->_height, 1) threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
-            _inRenderPass = aside;
+            if (!drawn) {
+                [self _videoCompute:store pipeline:pipeline into:picture];
+                gNmVideoStats.shader.fetch_add(1u, std::memory_order_relaxed);
+            } else if (![self _videoDraw:store into:picture]) why = "the draw could not be recorded";
+            _inRenderPass = aside;  // it was YES all the time: no command buffer may be split while the program's pass waits
             const int32_t rc = aside ? nm_v2_batch_aside(_batch, 1u) : NM_V2_OK;
             NMV2_LOCK(self) {
 #if NM_V2_HOST_TEST
-                if (nm_v2_host_test_video_fail & 2u) _error = nm_make_error(NM_V2_ERR_BACKEND, @"test");
+                if (nm_v2_host_test_video_fail & (drawn ? 6u : 2u)) _error = nm_make_error(NM_V2_ERR_BACKEND, @"test");
 #endif
                 if (_error != before) {
                     _error = before;
-                    why = "the shader could not be recorded";
+                    why = drawn ? "the draw could not be recorded" : "the shader could not be recorded";
                 }
                 if (rc != NM_V2_OK && !_error) _error = nm_make_error(rc, @"the pass around a video picture could not go on");  // no way back into the pass
             }
             if (made) *made = YES;
+            if (!why || rc != NM_V2_OK) break;
         }
         if (why) {
             nm_v2_video_without(store, why);
@@ -32994,16 +33066,16 @@ static void nm_v2_copy_promoted_linear_to_ubwc(NMV2CommandBuffer *cb,
     enc->_hasCustomPrimitiveRestartIndex = NO;
     enc->_primitiveRestartIndex = 0u;
     enc->_hasDrawnInPass = NO;
-    enc->_repeats = nm_v2_repeat_mode() && !enc->_passOpenGLModeEnabled;
+    enc->_repeats = nm_v2_repeat_mode() && !enc->_passOpenGLModeEnabled && !_ownPass;
     if (enc->_repeatLast) enc->_repeatLast->valid = false;
-    enc->_drop = nm_v2_drop_mode() && colorTextures[0] && rp.color_count == 1u && renderArrayLen <= 1u && !depth0Tex && !stencil0Tex &&
+    enc->_drop = !_ownPass && nm_v2_drop_mode() && colorTextures[0] && rp.color_count == 1u && renderArrayLen <= 1u && !depth0Tex && !stencil0Tex &&
                  colorTextures[0]->_desc.sampleCount <= 1u && !enc->_passOpenGLModeEnabled;
     enc->_fbDirtyRectCount = 0u;
     enc->_fbDirtyFullRt = NO;
     enc->_fbDirtyMask = 0u;
     enc->_ended = NO;
     enc->_cuts = enc->_cutNext = enc->_cutWaits = 0u;
-    if (nm_v2_cut_part() != kNMV2CutOff) {
+    if (nm_v2_cut_part() != kNMV2CutOff && !_ownPass) {
         NMV2DeviceState *cutSt = nm_v2_cb_device_state(self);
         const uint32_t why = enc->_twin ? kNMV2CutTwin : enc->_ownsSlots ? kNMV2CutParallel : resolveMask || rp.sample_count > 1u ? kNMV2CutSamples :
                              renderArrayLen > 1u ? kNMV2CutLayers : !cutSt || !cutSt->_dev ? kNMV2CutNoDevice : kNMV2CutPasses;
@@ -42922,7 +42994,8 @@ static NMV2Texture *nm_v2_video_new(id<MTLDevice> device, MTLTextureDescriptor *
     store->_height = h;
     store->_format = kind->bits == 10u ? MTLPixelFormatRGB10A2Unorm : MTLPixelFormatRGBA8Unorm;
     NMV2Texture *tex = nil;
-    if (cw && ch && nm_v2_video_pipeline(device, kind->planes == 1u)) {
+    store->_draw = nm_v2_video_draw(device, kind->planes == 1u, store->_format);
+    if (cw && ch && (store->_draw || nm_v2_video_pipeline(device, kind->planes == 1u))) {
         store->_numbers = nmv2_video_numbers(matrix, kind->full, kind->bits, cw, ch, kind->halfTheRows);
         store->_numbers.second = kind->second;
         for (NSUInteger p = 0; p < kind->planes; ++p) {

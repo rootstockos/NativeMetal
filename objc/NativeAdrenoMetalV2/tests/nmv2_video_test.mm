@@ -3,12 +3,13 @@
 // follows the caches; here it also does what the driver's video shader does. A pass samples the video into a w30r surface, and the pixels there are
 // compared with what the planes held when the command buffer ran.
 // The shader itself was compared with Apple's conversion on a Mac's GPU; see NMV2Video.h.
-// Argument "off": no picture may be made.
+// Argument "off": no picture may be made. With NATIVE_METAL_VIDEO_DRAW=0 a compute shader has to make them all, otherwise a draw.
 #define NMV2_VIDEO_TEST 1
 #include "nmv2_xr10_test.mm"
 #include "../NMV2Video.h"
 
 extern "C" id<MTLComputePipelineState> nm_v2_host_test_video_pipeline[2];
+extern "C" id<MTLRenderPipelineState> nm_v2_host_test_video_draw[4];
 extern "C" uint32_t nm_v2_host_test_video_fail;
 extern "C" void nm_v2_host_test_video(uint32_t *pictures, uint64_t *bytes);
 
@@ -61,37 +62,70 @@ static void convert(const Planes &p, const NMV2VideoNumbers &n, uint32_t px, uin
     memcpy(out, p.bytes == 2 ? &ten : &eight, 4);
 }
 static std::set<uint64_t> sPictures;   // every address a picture ever had
-static bool video(uint64_t shader, uint64_t set, uint32_t w, uint32_t h, const uint32_t *p) {
-    for (uint64_t k : sSpace->kernels) if (k == shader) return false;
-    if (sSpace->kernels.size() < 4) return false;
-    if (p[1] != (w + 7) / 8 || p[2] != (h + 7) / 8 || p[3] != 1) wrong("groups of the video shader");
-    const Image y = image(set + 64 * 32), to = image(set + 64 * 34);
+static uint32_t sDrawn, sComputed;     // which way they were made
+static uint64_t sCopier;               // a shader of the test that reads a picture
+static bool sLearn;
+static void convert(uint64_t set, const Image &to, uint32_t w, uint32_t h, uint32_t x0, uint32_t y0, uint32_t x1, uint32_t y1, int who) {
+    const Image y = image(set + 64 * 32);
     const bool pairs = y.format == 15, ten = to.format == kTen;
     const Image c = pairs ? Image{} : image(set + 64 * 33);
     const uint32_t *b = (const uint32_t *)at(set, 64);
     NMV2VideoNumbers n;
     memcpy(&n, at(b[0] | (uint64_t)(b[1] & 0x1ffff) << 32, sizeof n), sizeof n);
-    if ((!pairs && (y.format != (ten ? kR16 : 3) || c.format != (ten ? kRg16 : 15) || !c.linear)) || (to.format != kBytes && !ten) || !y.linear || y.w != w || y.h != h || to.w != w ||
-        to.h != h || n.second > pairs) {
+    if ((!pairs && (y.format != (ten ? kR16 : 3) || c.format != (ten ? kRg16 : 15) || !c.linear)) || (to.format != kBytes && !ten) || !y.linear || y.w != w || y.h != h || n.second > pairs) {
         char t[160];
-        snprintf(t, sizeof t, "the video shader with formats 0x%x 0x%x 0x%x, %ux%u %ux%u for %ux%u", y.format, c.format, to.format, y.w, y.h, to.w, to.h, w, h);
+        snprintf(t, sizeof t, "the video shader with formats 0x%x 0x%x 0x%x, %ux%u for %ux%u", y.format, c.format, to.format, y.w, y.h, w, h);
         wrong(t);
-        return true;
+        return;
     }
-    if (!find(sGpuOnly, to.va, 1)) { sOwn.emplace_back((size_t)to.pitch * to.h, 0x7e); sGpuOnly[to.va] = {(uint64_t)to.pitch * to.h, sOwn.back().data()}; }
+    if (!find(sGpuOnly, to.va, 1)) { sOwn.emplace_back((size_t)to.pitch * h, 0x7e); sGpuOnly[to.va] = {(uint64_t)to.pitch * h, sOwn.back().data()}; }
     sPictures.insert(to.va);
     sSpace->names[to.va] = name(y.va);
     sLog.push_back("rgb " + name(y.va));
     const uint32_t bytes = ten ? 2 : 1, luma = w * (pairs ? 2 : bytes), colors = c.w * 2 * bytes;
-    for (uint32_t r = 0; r < h; ++r) {
+    for (uint32_t r = y0; r <= y1; ++r) {
         touch(y.va + (uint64_t)r * y.pitch, luma, false, kShader);
-        touch(to.va + (uint64_t)r * to.pitch, w * 4, true, kShader);
+        touch(to.va + (uint64_t)r * to.pitch + x0 * 4, (x1 - x0 + 1) * 4, true, who);
     }
     for (uint32_t r = 0; r < c.h; ++r) touch(c.va + (uint64_t)r * c.pitch, colors, false, kShader);
     const Planes p2 = {{at(y.va, (uint64_t)y.pitch * (h - 1) + luma), pairs ? nullptr : at(c.va, (uint64_t)c.pitch * (c.h - 1) + colors)}, {y.pitch, c.pitch},
                        pairs ? w / 2 : c.w, pairs ? h : c.h, bytes, pairs ? 1u : 2u, n.second};
     uint8_t *out = at(to.va, (uint64_t)to.pitch * h);
-    for (uint32_t r = 0; r < h; ++r) for (uint32_t x = 0; x < w; ++x) convert(p2, n, x, r, out + (size_t)r * to.pitch + x * 4);
+    for (uint32_t r = y0; r <= y1; ++r) for (uint32_t x = x0; x <= x1; ++x) convert(p2, n, x, r, out + (size_t)r * to.pitch + x * 4);
+}
+static bool video(uint64_t shader, uint64_t set, uint32_t w, uint32_t h, const uint32_t *p) {
+    for (uint64_t k : sSpace->kernels) if (k == shader) return false;
+    if (sSpace->kernels.size() < 4) return false;
+    if (sLearn) { sLearn = false; sCopier = shader; return true; }
+    if (p[1] != (w + 7) / 8 || p[2] != (h + 7) / 8 || p[3] != 1) wrong("groups of the video shader");
+    if (shader == sCopier) {
+        const Image from = image(set + 64 * 32), to = image(set + 64 * 33);
+        if (from.format != kBytes || to.format != kHalf) { wrong("the test's copy has other textures"); return true; }
+        gpuOnly(to);
+        sLog.push_back("copy " + name(from.va));
+        for (uint32_t y = 0; y < h; ++y) for (uint32_t x = 0; x < w; ++x) setHalves(pixel(to, x, y, true, kShader), turned(unorm(pixel(from, x, y, false, kShader)), from.channels));
+        return true;
+    }
+    const Image to = image(set + 64 * 34);
+    ++sComputed;
+    if (to.w != w || to.h != h) wrong("the video shader writes a picture of another size");
+    convert(set, to, w, h, 0, 0, w - 1, h - 1, kShader);
+    return true;
+}
+static bool drawn(std::map<uint32_t, uint32_t> &r, uint32_t vertices) {
+    const uint32_t format = r[0x8822] & 0xff;   // 0x37: 10:10:10:2 as a target
+    const Image to = {r[0x8825] | (uint64_t)r[0x8826] << 32, 0, 0, format == 0x37 ? kTen : format, r[0x8823] << 6, !(r[0x8822] >> 8 & 3)};
+    if (to.format != kBytes && to.format != kTen) return false;
+    const uint64_t set = (r[0xab0a] | (uint64_t)r[0xab0b] << 32) & ~63ull;
+    const Image y = image(set + 64 * 32);
+    if (vertices != 3 || (r[0x8820] >> 7 & 15) != 15) wrong("a video draw with " + std::to_string(vertices) + " vertices");
+    if ((r[0x8240] & 0x7fff7fff) || (r[0x8241] & 0xffff) != y.w - 1 || r[0x8241] >> 16 != y.h - 1) wrong("a video draw that does not cover its picture");
+    ++sDrawn;
+    const uint64_t flags = r[0x8903] | (uint64_t)r[0x8904] << 32;   // of the compressed memory: they are set once, before the first pass
+    if (((uint64_t)y.w * y.h >= 16384 && y.h >= 16) != !to.linear) wrong("a video draw into the wrong kind of memory");
+    if (!to.linear && !find(sFlags, flags, 1)) wrong("compressed memory whose flags nobody has set");
+    const uint32_t x0 = r[0x8270] & 0xffff, y0 = r[0x8270] >> 16;
+    convert(set, to, y.w, y.h, x0, y0, std::min(r[0x8271] & 0xffff, y.w - 1), std::min(r[0x8271] >> 16, y.h - 1), kPass);
     return true;
 }
 
@@ -110,6 +144,7 @@ static Video film(uint32_t w, uint32_t h, const Kind &kind, uint32_t matrix, con
     return v;
 }
 static NSMutableArray *sKeep;
+static id<MTLComputePipelineState> sCopy;
 static id<MTLTexture> bare(id<MTLDevice> dev, const Video &v, MTLPixelFormat f, NSUInteger plane) {
     MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:f width:plane ? v.cw : v.w height:plane ? v.ch : v.h mipmapped:NO];
     d.usage = MTLTextureUsageShaderRead;
@@ -156,7 +191,8 @@ static void frames(const Kind &kind, uint32_t matrix, uint32_t w, uint32_t h) {
     check(which + "the texture tells what was asked for", ta.pixelFormat == (MTLPixelFormat)kind.format && ta.width == w && ta.height == h && ta.iosurface == a.s);
     const MTLScissorRect all = {0, 0, w, h}, top = {0, 0, w, (h + 1) / 2}, low = {0, h / 2, w, h - h / 2};
     log();
-    for (int frame = 0; frame < 5; ++frame) {   // the same texture, new frames between the command buffers
+    sFirst = 0;
+    for (int frame = 0; frame < 5; ++frame) @autoreleasepool {   // the same texture, new frames between the command buffers
         if (frame) a.show(sSeed++);
         id<MTLCommandBuffer> cb = [app.queue commandBuffer];
         id<MTLRenderCommandEncoder> e = app.pass(cb, ts, MTLLoadActionClear);
@@ -168,6 +204,7 @@ static void frames(const Kind &kind, uint32_t matrix, uint32_t w, uint32_t h) {
         if (frame == 0 || frame == 4) expect(which + "frame " + std::to_string(frame), l, "rgb A, clear, draw A, draw A, pack S", pixels(s, want(a), all, kind.bytes == 2));
         else if (!pixels(s, want(a), all, kind.bytes == 2).empty()) check(which + "a frame", false, pixels(s, want(a), all, kind.bytes == 2));
     }
+    check(which + "new memory is prepared once", sFirst <= 1, std::to_string(sFirst));
     {   // bound in the middle of a pass, two films, and a second pass
         id<MTLCommandBuffer> cb = [app.queue commandBuffer];
         id<MTLRenderCommandEncoder> e = app.pass(cb, ts, MTLLoadActionClear);
@@ -263,6 +300,62 @@ static void rest(void) {
             [e endEncoding];
             run(cb);
             expect("bound in the middle of a compute encoder", log(), "write H, rgb A, write H");
+            for (MTLDispatchType how : {MTLDispatchTypeSerial, MTLDispatchTypeConcurrent}) {   // no pass at all but the last one, which shows what the shader read
+                a.show(sSeed++);
+                cb = [app.queue commandBuffer];
+                e = [cb computeCommandEncoderWithDispatchType:how];
+                [e setComputePipelineState:sCopy];
+                [e setTexture:ta atIndex:0];
+                [e setTexture:half atIndex:1];
+                [e dispatchThreads:MTLSizeMake(64, 32, 1) threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
+                [e endEncoding];
+                id<MTLRenderCommandEncoder> last = app.pass(cb, ts, MTLLoadActionClear);
+                app.sample(last, half, ts, all);
+                [last endEncoding];
+                run(cb);
+                expect(how == MTLDispatchTypeSerial ? "read by a compute shader" : "read by a compute shader in a concurrent encoder", log(), "rgb A, copy A, clear, draw H, pack S", pixels(s, want(a), all));
+            }
+        }
+        for (uint32_t why : {4u, 8u}) for (bool open : {true, false}) if (nm_v2_host_test_video_draw[0]) {   // the draw fails, and the compute shader makes the picture; before a pass, and in an encoder
+            nm_v2_host_test_video_fail = why;
+            sDrawn = sComputed = 0;
+            id<MTLCommandBuffer> cb = [app.queue commandBuffer];
+            if (!open) { id<MTLComputeCommandEncoder> c = [cb computeCommandEncoder]; [c setTexture:ta atIndex:0]; [c endEncoding]; }
+            id<MTLRenderCommandEncoder> e = app.pass(cb, ts, MTLLoadActionClear);
+            app.fill(e, ts, all, 1);
+            app.sample(e, ta, ts, all);
+            [e endEncoding];
+            nm_v2_host_test_video_fail = 0;
+            run(cb);
+            expect(why == 4 ? "a draw that cannot be recorded" : "a draw that is not there", log(), why == 4 ? "rgb A, rgb A, clear, draw, draw A, pack S" : "rgb A, clear, draw, draw A, pack S", pixels(s, want(a), all) + (sComputed == 1 ? "" : "no compute shader"));
+            sComputed = 0;
+        }
+        if (nm_v2_host_test_video_draw[0]) @autoreleasepool {   // the compute shader's picture goes back into the pool as well, and a draw must not get it
+            const Video big = film(176, 144, kKinds[0], 1, "A");
+            const Surface wide = surface(176, 144, false, 0, "S");
+            id<MTLTexture> from = on(app.dev, big), to = on(app.dev, wide, kFormat[2]);
+            const auto show = [&](NSMutableArray *all) {
+                id<MTLCommandBuffer> cb = [app.queue commandBuffer];
+                id<MTLRenderCommandEncoder> e = app.pass(cb, to, MTLLoadActionClear);
+                app.sample(e, from, to, (MTLScissorRect){0, 0, 176, 144});
+                [e endEncoding];
+                [all addObject:cb];
+            };
+            @autoreleasepool {
+                nm_v2_host_test_video_fail = 4;
+                NSMutableArray *one = [NSMutableArray array];
+                show(one);
+                nm_v2_host_test_video_fail = 0;
+                run(one[0]);
+            }
+            log();
+            sComputed = 0;
+            NSMutableArray *three = [NSMutableArray array];   // more than the pool has of the right kind
+            for (int i = 0; i < 3; ++i) show(three);
+            std::string all;
+            for (id<MTLCommandBuffer> cb in three) { run(cb); all += log() + "; "; }
+            expect("drawn again after a picture of the compute shader", all, "rgb A, clear, draw A, pack S; rgb A, clear, draw A, pack S; rgb A, clear, draw A, pack S; ", pixels(wide, want(big), {0, 0, 176, 144}) + (sComputed ? "a compute shader" : ""));
+            CFRelease(big.s); CFRelease(wide.s);
         }
         {   // through a handle
             const uint64_t handle = [ta gpuResourceID]._impl, plane = [bare(app.dev, a, MTLPixelFormatR8Unorm, 0) gpuResourceID]._impl;
@@ -506,6 +599,22 @@ int main(int argc, char **argv) {
             nm_v2_host_test_set_written_textures(f, 4);
             nm_v2_host_test_video_pipeline[pairs] = [app.dev newComputePipelineStateWithFunction:f error:nil];
         }
+        const char *way = getenv("NATIVE_METAL_VIDEO_DRAW");
+        const bool draws = !way || way[0] != '0';
+        for (uint32_t i = 0; draws && i < 4; ++i) {
+            MTLRenderPipelineDescriptor *d = [MTLRenderPipelineDescriptor new];
+            d.vertexFunction = nm_v2_host_test_make_reflected_fn(app.dev, "video_corners", MTLFunctionTypeVertex, nullptr, 0u, NO);
+            d.fragmentFunction = nm_v2_host_test_make_reflected_fn(app.dev, i & 1 ? "video_pairs_drawn" : "video_planes_drawn", MTLFunctionTypeFragment, nullptr, 0u, NO);
+            nm_v2_host_test_set_shader(d.vertexFunction, nullptr, 1u, 0u, 0ULL);
+            nm_v2_host_test_set_shader(d.fragmentFunction, nullptr, 0u, 0u, i & 1 ? 1 : 3);
+            d.colorAttachments[0].pixelFormat = i & 2 ? MTLPixelFormatRGB10A2Unorm : MTLPixelFormatRGBA8Unorm;
+            nm_v2_host_test_video_draw[i] = [app.dev newRenderPipelineStateWithDescriptor:d error:nil];
+            if (!nm_v2_host_test_video_draw[i]) check("a pipeline for the draw", false);
+        }
+        id<MTLFunction> copier = nm_v2_host_test_make_reflected_fn(app.dev, "copy", MTLFunctionTypeKernel, nullptr, 0, NO);
+        nm_v2_host_test_set_shader(copier, nullptr, 0, 0, 3);
+        nm_v2_host_test_set_written_textures(copier, 2);
+        sCopy = [app.dev newComputePipelineStateWithFunction:copier error:nil];
         app.here();
         nm_v2_host_test_set_gpu(gpu);
         for (bool wide : {false, true}) {   // the addresses of the other shaders
@@ -523,8 +632,17 @@ int main(int argc, char **argv) {
             [e dispatchThreads:MTLSizeMake(8, 8, 1) threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
             [e endEncoding];
             run(cb);
+            sOther = video;
+            sOtherDraw = drawn;
+            sLearn = true;
+            cb = [app.queue commandBuffer];
+            e = [cb computeCommandEncoder];
+            [e setComputePipelineState:sCopy];
+            [e setTexture:on(app.dev, s, kFormat[2]) atIndex:1];
+            [e dispatchThreads:MTLSizeMake(8, 8, 1) threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
+            [e endEncoding];
+            run(cb);
         }
-        sOther = video;
         log();
         if (off) {
             const Video a = film(64, 32, kKinds[0], 1, "A");
@@ -542,6 +660,8 @@ int main(int argc, char **argv) {
         }
         for (const Kind &k : kKinds) for (uint32_t m : {0u, 1u, 9u}) @autoreleasepool { frames(k, m, 64, 32); }
         for (const Kind &k : kKinds) @autoreleasepool { frames(k, 6, k.planes == 1 ? 98 : 97, 63); }
+        for (const Kind &k : {kKinds[0], kKinds[2], kKinds[8]}) @autoreleasepool { frames(k, 1, 176, 144); }   // large enough to be compressed
+        check(draws ? "every picture was drawn" : "a compute shader made every picture", draws ? sDrawn && !sComputed : sComputed && !sDrawn, std::to_string(sDrawn) + " and " + std::to_string(sComputed));
         rest();
     }
     printf("%d failed\n", sFailed);

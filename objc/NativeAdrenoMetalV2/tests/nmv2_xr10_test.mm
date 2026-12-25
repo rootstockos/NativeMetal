@@ -225,7 +225,9 @@ static void dispatch(std::map<uint32_t, uint32_t> &r, const uint32_t *p) {
     }
 }
 static Color sColors[100];   // a draw with n vertices writes color n - 3; with n + 100 it reads the texture in slot n - 3 at the same pixel
+static bool (*sOtherDraw)(std::map<uint32_t, uint32_t> &r, uint32_t vertices);
 static void draw(std::map<uint32_t, uint32_t> &r, uint32_t vertices) {
+    if (sOtherDraw && sOtherDraw(r, vertices)) return;
     const Image to = {r[0x8825] | (uint64_t)r[0x8826] << 32, 0, 0, r[0x8822] & 0xff, r[0x8823] << 6, !(r[0x8822] >> 8 & 3)};
     const uint32_t x0 = std::max(r[0x8240] & 0xffff, r[0x8270] & 0xffff), y0 = std::max(r[0x8240] >> 16, r[0x8270] >> 16),
                    x1 = std::min(r[0x8241] & 0xffff, r[0x8271] & 0xffff), y1 = std::min(r[0x8241] >> 16, r[0x8271] >> 16), mask = r[0x8820] >> 7 & 15;
@@ -245,6 +247,8 @@ static void draw(std::map<uint32_t, uint32_t> &r, uint32_t vertices) {
         setHalves(t, was);
     }
 }
+static std::map<uint64_t, Range> sFlags;   // of compressed memory: where they have ever been set, which happens once, with a clear of the memory behind them
+static uint32_t sFirst;                    // how often
 static void blit(std::map<uint32_t, uint32_t> &r) {
     const uint32_t out = r[0x8c17] & 0xff, x0 = r[0x8505] & 0x3fff, y0 = r[0x8505] >> 16 & 0x3fff, x1 = r[0x8506] & 0x3fff, y1 = r[0x8506] >> 16 & 0x3fff;
     const uint32_t bpp = out == 0x82 || out == 0x83 || out == 0x84 ? 16 : out == 0x67 || out == 0x68 || out == 0x65 ? 8 : size(out);
@@ -252,6 +256,15 @@ static void blit(std::map<uint32_t, uint32_t> &r) {
     gpuOnly(to);
     const uint32_t row = (x1 - x0 + 1) * bpp;
     if (r[0x8c00] >> 7 & 1) {   // one color
+        if (out == kR32 || (out != kHalf && find(sFlags, to.va - 1, 1))) {
+            for (uint32_t y = y0; y <= y1; ++y) {
+                const uint64_t va = to.va + (uint64_t)y * to.pitch + x0 * size(out);
+                touch(va, row, true, kPass);
+                if (out == kR32) sFlags[va] = {row, (uint8_t *)1};
+            }
+            sFirst += out == kR32;
+            return;
+        }
         if (out != kHalf) { wrong("a clear with format " + std::to_string(out)); return; }
         sLog.push_back("clear");
         uint16_t c[4];
@@ -314,7 +327,7 @@ static void play(const uint32_t *w, uint32_t count, std::map<uint32_t, uint32_t>
                     memcpy(c, &r[0x88df], 4);
                     memcpy(c + 2, &r[0x88e0], 4);
                     for (uint32_t y = y0; y <= y1; ++y) for (uint32_t x = x0; x <= x1; ++x) memcpy(pixel(to, x, y, true, kPass), c, 8);
-                } else for (uint32_t y = y0; y <= y1; ++y) touch(va + (uint64_t)y * (r[0x88da] << 6) + x0 * 8, (x1 - x0 + 1) * 8, kind != 3, kPass);
+                } else for (uint32_t y = y0, bytes = size(r[0x8822] & 0xff); y <= y1; ++y) touch(va + (uint64_t)y * (r[0x88da] << 6) + x0 * bytes, (x1 - x0 + 1) * bytes, kind != 3, kPass);
             }
         } else if (op == 0x26) {
             sRunning.clear();

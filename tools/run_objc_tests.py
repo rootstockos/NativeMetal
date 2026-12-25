@@ -273,6 +273,8 @@ def main() -> int:
             if name == "display/backboardd":
                 for mode in ("0", "2"):
                     run(["env", f"NATIVE_METAL_A810_FAST_CLEAR={mode}", str(bin_path)])
+            if name == "nmv2_video_test":  # pictures made by the compute shader; without the variable they are drawn
+                run(["env", "NATIVE_METAL_VIDEO_DRAW=0", str(bin_path)])
             if name == "nmv2_surface_wait_test":
                 run(["env", "NATIVE_METAL_SURFACE_WAIT=0", str(bin_path)])
                 run(["env", "NATIVE_METAL_SURFACE_WAIT_DEFAULT=0", str(bin_path)])

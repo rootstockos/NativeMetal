@@ -5,6 +5,7 @@
 // draw has a number of its own, and the visibility buffer must hold the same at the end.
 // Arguments: ROUNDS SEED for the random passes. Under the name backboardd nothing may be cut.
 #import <Foundation/Foundation.h>
+#import <IOSurface/IOSurfaceRef.h>
 #import <Metal/Metal.h>
 #include <algorithm>
 #include <cstdio>
@@ -24,6 +25,7 @@ extern "C" void nm_v2_host_test_set_vertex_reads(id<MTLFunction> fn, uint32_t sl
 extern "C" void nm_v2_host_test_cut_stats(id<MTLDevice> device, uint64_t out[19]);
 extern "C" uint64_t nm_v2_host_test_cut_reason(const char *name);
 extern "C" uint32_t nm_v2_host_test_texture_hw_sample_count(id<MTLTexture> tex);
+extern "C" { extern id<MTLRenderPipelineState> nm_v2_host_test_video_draw[4]; }
 extern "C" void nm_v2_test_us_per_draw(float us);
 extern "C" void nm_v2_test_forget_batches(void);
 extern "C" size_t nm_v2_test_batch(uint32_t at, uint8_t *to, size_t room, uint64_t about[2]);
@@ -54,7 +56,8 @@ struct Shot {
     uint32_t batch;
 };
 // The GPU's memory as far as the counting goes, the pixels counted so far, the draws, and the copies and clears of the 2D engine.
-struct Counting { std::map<uint64_t, uint32_t> memory; uint64_t pixels = 0, draws = 0, blits = 0; std::vector<std::map<uint32_t, uint32_t>> resolves; };
+struct Counting { std::map<uint64_t, uint32_t> memory; uint64_t pixels = 0, draws = 0, blits = 0, films = 0, marks = 0; std::vector<std::map<uint32_t, uint32_t>> resolves; };
+static const uint32_t kFilm[2][2] = {{320, 180}, {352, 176}};  // no pass and no scissor of the test has these sizes
 static Counting sGpu;
 static const uint64_t kScratch = 0x7100000000ull;
 static uint64_t load64(uint64_t va) { return sGpu.memory[va] | (uint64_t)sGpu.memory[va + 4] << 32; }
@@ -71,6 +74,7 @@ static void run(uint32_t batch, const uint32_t *w, size_t count, Shot &now, std:
             for (size_t k = 0; k < n; ++k) now.regs[(w[i] >> 8 & 0x3ffff) + (uint32_t)k] = p[k];
         } else {
             const uint32_t op = w[i] >> 16 & 0x7f;
+            sGpu.marks += op == 0x3e;  // CP_REG_TO_MEM: the time or the clock of a pass is written down
             const auto follow = [&](uint64_t va, size_t words) {
                 std::vector<uint32_t> in(words);
                 if (depth < 3 && nm_v2_test_batch_memory(batch, va, (uint8_t *)in.data(), words * 4) == words * 4) run(batch, in.data(), words, now, out, depth + 1);
@@ -90,6 +94,13 @@ static void run(uint32_t batch, const uint32_t *w, size_t count, Shot &now, std:
                 else { x.va = p[1] | (uint64_t)p[2] << 32; x.now = {units, from}; }
                 now.loads[key] = x;
             } else if (op == 0x38 || op == 0x2a || op == 0x22 || op == 0x28 || op == 0x29 || op == 0x3b) {  // the draws
+                const uint32_t corner = now.regs[0x8241];
+                if (corner == (kFilm[0][0] - 1 | (kFilm[0][1] - 1) << 16) || corner == (kFilm[1][0] - 1 | (kFilm[1][1] - 1) << 16)) {  // the driver's own, which makes the picture of a film
+                    ++sGpu.films;
+                    sGpu.pixels += 777;  // a query that is open here counts them
+                    i += n + 1;
+                    continue;
+                }
                 Shot s = now;
                 s.batch = batch;
                 s.draw.assign(p, p + n);
@@ -135,7 +146,7 @@ static std::vector<Shot> shots(uint32_t at) {
     nm_pm4_a740_result_free(&pm4);
     return out;
 }
-struct Seen { std::vector<Shot> shots; std::vector<size_t> parts; uint32_t first = 0; std::vector<uint32_t> counted; uint64_t blits = 0; std::vector<std::map<uint32_t, uint32_t>> resolves; };
+struct Seen { std::vector<Shot> shots; std::vector<size_t> parts; uint32_t first = 0; std::vector<uint32_t> counted; uint64_t blits = 0, films = 0, marks = 0; std::vector<std::map<uint32_t, uint32_t>> resolves; };
 static Seen seen(uint32_t from) {
     Seen s;
     s.first = from;
@@ -150,6 +161,8 @@ static Seen seen(uint32_t from) {
     for (uint64_t k = 0; k < counts.length; k += 4) s.counted.push_back(sGpu.memory[base + k]);
     s.blits = sGpu.blits;
     s.resolves = sGpu.resolves;
+    s.films = sGpu.films;
+    s.marks = sGpu.marks;
     return s;
 }
 struct Pair { uint32_t i, j; };  // the two batches
@@ -266,13 +279,29 @@ static void twice(float us, const std::function<void(void)> &body, Seen &whole, 
     after = seen(from);
 }
 static std::vector<bool> sAttributes;  // of the draws of the last random pass
+static std::vector<uint32_t> sTextures; // which textures the pipeline of each draw reads
+// The descriptors of the textures. Of a film only the picture's address may be another one.
+static std::string differTextures(const Shot &x, const Shot &y, uint32_t slots) {
+    const auto set = [](const Shot &s) { return (s.regs.at(0xab0a) | (uint64_t)s.regs.at(0xab0b) << 32) & 0xffffffffffc0ull; };
+    for (uint32_t k = 0; slots >> k; ++k) {
+        if (!(slots >> k & 1)) continue;
+        uint32_t a[16], b[16];
+        char row[120];
+        if (nm_v2_test_batch_memory(x.batch, set(x) + 64 * (32 + k), (uint8_t *)a, 64) != 64 || nm_v2_test_batch_memory(y.batch, set(y) + 64 * (32 + k), (uint8_t *)b, 64) != 64) { snprintf(row, sizeof row, "texture %u: no descriptor", k); return row; }
+        const uint32_t w = a[2] & 0x7fff, h = a[2] >> 15 & 0x7fff;
+        const bool film = (w == kFilm[0][0] && h == kFilm[0][1]) || (w == kFilm[1][0] && h == kFilm[1][1]);
+        for (int i = 0; i < 16; ++i) if ((a[i] ^ b[i]) & ~(film ? i == 0 ? ~0u : i == 1 || i == 5 ? 0x1ffffu : i == 4 ? ~63u : 0u : 0u)) { snprintf(row, sizeof row, "texture %u, %ux%u, word %d: %08x %08x", k, w, h, i, a[i], b[i]); return row; }
+    }
+    return "";
+}
 static std::string compare(const Seen &a, const Seen &b) {
     if (a.shots.size() != b.shots.size()) return std::to_string(a.shots.size()) + " and " + std::to_string(b.shots.size()) + " draws";
     for (size_t i = 0; i < a.shots.size(); ++i) {
-        const std::string d = differ(a.shots[i], b.shots[i], i < sAttributes.size() && sAttributes[i]);
+        std::string d = differ(a.shots[i], b.shots[i], i < sAttributes.size() && sAttributes[i]);
+        if (d.empty() && i < sTextures.size()) d = differTextures(a.shots[i], b.shots[i], sTextures[i]);
         if (!d.empty()) return "draw " + std::to_string(i) + " (part " + std::to_string(b.shots[i].batch - b.first) + "): " + d;
     }
-    if (a.blits != b.blits) return std::to_string(a.blits) + " and " + std::to_string(b.blits) + " clears and copies";
+    if (a.blits != b.blits && !b.films) return std::to_string(a.blits) + " and " + std::to_string(b.blits) + " clears and copies";
     if (a.resolves.size() != b.resolves.size()) return std::to_string(a.resolves.size()) + " and " + std::to_string(b.resolves.size()) + " clears by the resolve engine";
     for (size_t k = 0; k < a.resolves.size(); ++k) if (a.resolves[k] != b.resolves[k]) return "clear " + std::to_string(k) + " by the resolve engine";
     for (size_t k = 0; k < a.counted.size(); ++k) if (a.counted[k] != b.counted[k]) return "counted at " + std::to_string(4 * k) + ": " + std::to_string(a.counted[k]) + " and " + std::to_string(b.counted[k]);
@@ -289,7 +318,9 @@ static MTLRenderPassDescriptor *kindOf(Kind k, bool counted, bool adds) {
     if (counted) { rp.visibilityResultBuffer = counts; if (adds) [(id)rp setValue:@1 forKey:@"visibilityResultType"]; }
     return rp;
 }
-static void randomDraws(Enc e, int n, std::minstd_rand r, bool fetch = false, bool counted = false) {
+static id<MTLTexture> films[2], plain[2];  // video, and pictures as the driver makes them of it
+static uint32_t sBound;                     // which were bound
+static void randomDraws(Enc e, int n, std::minstd_rand r, bool fetch = false, bool counted = false, id<MTLTexture> __strong *shown = nullptr) {
     std::vector<uint8_t> bytes(64);
     const auto put = [&](int stage) { for (auto &b : bytes) b = (uint8_t)r(); stage ? [e setFragmentBytes:bytes.data() length:64 atIndex:0] : [e setVertexBytes:bytes.data() length:64 atIndex:0]; };
     [e setRenderPipelineState:pipes[0]];
@@ -299,6 +330,7 @@ static void randomDraws(Enc e, int n, std::minstd_rand r, bool fetch = false, bo
     for (int i = 0; i < 4; ++i) [e setFragmentTexture:pictures[i] atIndex:i];
     [e setFragmentSamplerState:samplers[0] atIndex:0];
     sAttributes.clear();
+    sTextures.clear();
     size_t pipe = 0;
     for (int i = 0; i < n; ++i) {
         const int run = r() % 6 == 0 ? 1 + (int)(r() % 9) : 1;  // draws with nothing between them are put together
@@ -325,10 +357,12 @@ static void randomDraws(Enc e, int n, std::minstd_rand r, bool fetch = false, bo
             const uint32_t how = r() % 4;
             [e setVisibilityResultMode:how == 1 ? MTLVisibilityResultModeBoolean : how == 2 ? MTLVisibilityResultModeCounting : MTLVisibilityResultModeDisabled offset:how == 1 || how == 2 ? 16 * (r() % 6) + 8 * (how - 1) : 0];  // a place is for one of them
         }
+        if (shown && r() % 12 == 0) { const uint32_t which = r() % 2; sBound |= 1u << which; [e setFragmentTexture:shown[which] atIndex:r() % 4]; }
         if (fetch && r() % 40 == 0) { pipe = 0; [e setRenderPipelineState:fetching]; }
         const uint32_t way = r() % 8;
         for (int k = 0; k < run; ++k) {
             sAttributes.push_back(pipe >= 4);
+            sTextures.push_back((const uint32_t[]){0, 0, 3, 15, 0, 5}[pipe]);
             if (way < 4) [e drawIndexedPrimitives:MTLPrimitiveTypeTriangle indexCount:3 + 3 * (r() % 3) indexType:MTLIndexTypeUInt16 indexBuffer:indices indexBufferOffset:12 * (r() % 50) instanceCount:1 + r() % 2 baseVertex:r() % 3 baseInstance:0];
             else if (way < 6) [e drawPrimitives:r() % 2 ? MTLPrimitiveTypeTriangle : MTLPrimitiveTypeTriangleStrip vertexStart:r() % 9 vertexCount:3 + r() % 6 instanceCount:1 baseInstance:r() % 2];
             else if (way == 6) [e drawIndexedPrimitives:MTLPrimitiveTypeTriangle indexType:MTLIndexTypeUInt16 indexBuffer:indices indexBufferOffset:0 indirectBuffer:arguments indirectBufferOffset:0];
@@ -370,6 +404,56 @@ static void randomPasses(int rounds, unsigned seed) {
     for (int k = 0; k < (several ? 2 : 3); ++k) for (size_t c : cutOf[k]) every = every && c;
     check("passes of every kind are cut", sMode != 1 || every);
     check(sMode == 1 ? "enough is cut to prove something" : "nothing is cut", sMode == 1 ? parts > 2u * (unsigned)rounds : parts == (unsigned)rounds);
+}
+// Video that is bound in the middle of a pass: the driver draws its picture first, in a pass of its own before this one. The program's pass must not
+// notice: at every draw it has the state that it has with a plain picture, whole and cut, and counts the same pixels.
+static void filmPasses(int rounds, unsigned seed) {
+    printf("== video in the middle of a pass\n");
+    std::minstd_rand r(seed);
+    size_t bad = 0, parts = 0, made = 0, wrong = 0, elsewhere = 0, seenPasses = 0, marks = 0, marked = 0;
+    for (int round = 0; round < rounds; ++round) @autoreleasepool {
+        const std::minstd_rand own(1 + r() % 1000000);
+        const int n = 60 + (int)(r() % 60);
+        const Kind kind = (Kind)(r() % 2);
+        const bool counted = r() % 2;
+        MTLRenderPassDescriptor *(^rp)(void) = ^{ return kindOf(kind, counted, false); };
+        const auto body = [&](id<MTLTexture> __strong *shown) { sBound = 0; pass([&](Enc e) { randomDraws(e, n, own, false, counted, shown); }, rp()); };
+        Seen with[4];
+        uint64_t begun[4];
+        for (int k = 0; k < 4; ++k) {   // plain pictures, and again when the pass is known to be long, and so cut; the same with video
+            if (k % 2 == 0) calm(rp);
+            nm_v2_test_us_per_draw(150);
+            if (!k) nm_v2_test_forget_batches();
+            const uint32_t from = batches();
+            (void)nm_v2_host_test_cut_reason("passes");
+            body(k > 1 ? films : plain);
+            begun[k] = nm_v2_host_test_cut_reason("passes");
+            with[k] = seen(from);
+        }
+        elsewhere += with[1].parts != with[3].parts;
+        for (int k = 0; k < 2; ++k) {
+            seenPasses += begun[k] != begun[k + 2] || (sMode && !begun[k]);
+            marks += with[k].marks != with[k + 2].marks;
+            marked += with[k].marks;
+        }
+        nm_v2_test_us_per_draw(0.01f);
+        (void)stats();
+        parts += with[3].parts.size();
+        for (int k = 2; k < 4; ++k) {
+            made += with[k].films;
+            wrong += with[k].films != (uint64_t)__builtin_popcount(sBound) || with[k - 2].films;
+            const std::string d = compare(with[0], with[k]);
+            if (!d.empty() && ++bad <= 3) printf("  round %d (targets %d, counted %d, %s): %s; %s\n", round, kind, counted, k == 2 ? "whole" : "cut", d.c_str(), sizes(with[k]).c_str());
+        }
+    }
+    printf("  %zu pictures, %zu parts\n", made, parts);
+    check("the same state and the same count as with a plain picture", !bad);
+    check("one picture for every film", !wrong && made > (size_t)rounds);
+    check("they are cut at the same draws", !elsewhere);
+    check("the driver's own pass is not in the statistics", !seenPasses);
+    printf("  %zu times written down\n", marked);
+    check("nobody takes its time", !marks);
+    check("these passes are cut as others are", sMode == 1 ? parts > 2u * (unsigned)rounds : parts == (unsigned)rounds);
 }
 static void cases(void) {
     printf("== which passes, and where\n");
@@ -492,9 +576,24 @@ static id<MTLTexture> target(MTLPixelFormat f, NSUInteger size, NSUInteger sampl
     if (samples > 1) { t.textureType = MTLTextureType2DMultisample; t.sampleCount = samples; }
     return [dev newTextureWithDescriptor:t];
 }
+static id<MTLTexture> film(const uint32_t size[2]) {
+    const uint32_t w = size[0], h = size[1], row = 384, second = (row * h + 16383) & ~16383u;
+    const auto plane = [&](uint32_t pw, uint32_t ph, uint32_t bytes, uint32_t offset) {
+        return @{(id)kIOSurfacePlaneWidth: @(pw), (id)kIOSurfacePlaneHeight: @(ph), (id)kIOSurfacePlaneBytesPerElement: @(bytes), (id)kIOSurfacePlaneBytesPerRow: @(row),
+                 (id)kIOSurfacePlaneOffset: @(offset), (id)kIOSurfacePlaneSize: @(row * ph)};
+    };
+    IOSurfaceRef s = IOSurfaceCreate((__bridge CFDictionaryRef)@{(id)kIOSurfaceWidth: @(w), (id)kIOSurfaceHeight: @(h), (id)kIOSurfacePixelFormat: @((unsigned)'420v'),
+        (id)kIOSurfacePlaneInfo: @[plane(w, h, 1, 0), plane(w / 2, h / 2, 2, second)], (id)kIOSurfaceAllocSize: @(second + ((row * h / 2 + 16383) & ~16383u))});
+    MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:(MTLPixelFormat)500 width:w height:h mipmapped:NO];
+    d.usage = MTLTextureUsageShaderRead;
+    id<MTLTexture> t = [dev newTextureWithDescriptor:d iosurface:s plane:0];
+    if (!t) { printf("FAIL: a video texture\n"); exit(1); }
+    return t;
+}
 int main(int argc, char **argv) {
     @autoreleasepool {
         setvbuf(stdout, nullptr, _IOLBF, 0);
+        setenv("NATIVE_METAL_VIDEO_RGB", "1", 1);
         setenv("NATIVE_METAL_PREFER_SYSMEM_1X", "1", 1);  // as on iOS; what is drawn in tiles the phone never cuts, and the mock GPU does not know
         const char *mode = getenv("NATIVE_METAL_CUT_PASSES") ?: getenv("NATIVE_METAL_CUT_PASSES_DEFAULT");
         sMode = mode ? atoi(mode) : 1;  // on by default
@@ -528,8 +627,28 @@ int main(int argc, char **argv) {
         const MTLDrawIndexedPrimitivesIndirectArguments ix = {6, 1, 0, 0, 0};
         const MTLDrawPrimitivesIndirectArguments dr = {3, 1, 0, 0};
         memcpy(arguments.contents, &ix, sizeof ix); memcpy((uint8_t *)arguments.contents + 32, &dr, sizeof dr);
+        {
+            MTLRenderPipelineDescriptor *d = [MTLRenderPipelineDescriptor new];
+            d.vertexFunction = nm_v2_host_test_make_reflected_fn(dev, "video_corners", MTLFunctionTypeVertex, nullptr, 0u, NO);
+            d.fragmentFunction = nm_v2_host_test_make_reflected_fn(dev, "video_planes_drawn", MTLFunctionTypeFragment, nullptr, 0u, NO);
+            nm_v2_host_test_set_shader(d.vertexFunction, nullptr, 1u, 0u, 0ULL);
+            nm_v2_host_test_set_shader(d.fragmentFunction, nullptr, 0u, 0u, 3u);
+            d.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA8Unorm;
+            nm_v2_host_test_video_draw[0] = [dev newRenderPipelineStateWithDescriptor:d error:nil];
+            for (int i = 0; i < 2; ++i) {
+                films[i] = film(kFilm[i]);
+                MTLTextureDescriptor *t = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm width:kFilm[i][0] height:kFilm[i][1] mipmapped:NO];
+                t.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+                t.storageMode = MTLStorageModePrivate;
+                plain[i] = [dev newTextureWithDescriptor:t];
+            }
+        }
+        const int rounds = argc > 1 ? atoi(argv[1]) : 300;
+        const unsigned seed = argc > 2 ? (unsigned)atoi(argv[2]) : 1u;
         cases();
-        randomPasses(argc > 1 ? atoi(argv[1]) : 300, argc > 2 ? (unsigned)atoi(argv[2]) : 1u);
+        randomPasses(rounds, seed);
+        const char *drawn = getenv("NATIVE_METAL_VIDEO_DRAW");
+        if (!drawn || drawn[0] != '0') filmPasses(rounds, seed + 100);
         printf(sFailed ? "%d FAILED\n" : "all passed\n", sFailed);
     }
     return sFailed ? 1 : 0;

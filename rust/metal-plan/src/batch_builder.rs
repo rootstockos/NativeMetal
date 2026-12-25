@@ -13437,6 +13437,56 @@ mod occlusion_query_tests {
     }
 
     #[test]
+    fn a_whole_pass_recorded_aside_leaves_the_open_one_alone() {
+        let mut reg = ResourceRegistry::new(1, MemoryLimits::default());
+        let [color, depth] = cut_test_targets(&mut reg);
+        let read = reg_buf(&mut reg, 10, 4096);
+        // The first pass is the open one, the second is recorded while that is open. Then the first is cut.
+        let record = |aside: bool| {
+            let mut one = CommandPlan::new(82, BackendKind::XnuAdreno, 0, 0);
+            let mut two = CommandPlan::new(83, BackendKind::XnuAdreno, 0, 0);
+            one.begin_render_pass_with_desc(cut_test_pass(color, depth), true).unwrap();
+            let pass = one.active_pass_id();
+            let look = one.look_at_active_pass().unwrap();
+            one.watch_active_pass(5);
+            let mut numbers = Vec::new();
+            for n in 0..4 {
+                if aside && n == 2 {
+                    one.begin_aside().unwrap();
+                    let other = RenderPassDescriptor { render_width: 64, depth_stencil_attachment: None, ..cut_test_pass(color, depth) };
+                    let own = one.begin_render_pass_with_desc(other, false).unwrap();
+                    assert!(own != pass);
+                    one.use_resource(read, ACCESS_READ);
+                    one.ubo_patch_entries.push((99, one.ops.len()));
+                    one.draw_primitives(PrimitiveType::TriangleList, 99, 3, 1, 0).unwrap();
+                    one.end_render_pass().unwrap();
+                    one.end_aside().unwrap();
+                    assert_eq!(one.active_pass_id(), pass);
+                    let now = one.look_at_active_pass().unwrap();
+                    assert!(now.may_cut && now.kind == look.kind && now.pixels == look.pixels);
+                }
+                one.ubo_patch_entries.push((n, one.ops.len()));
+                one.draw_primitives(PrimitiveType::TriangleList, n, 3, 1, 0).unwrap();
+                numbers.push(one.mark_last_draw().unwrap().0);
+            }
+            for &(n, at) in &one.ubo_patch_entries {
+                assert!(matches!(one.ops[at], PlannedOp::DrawPrimitives { vertex_start, .. } if vertex_start == n));
+            }
+            one.cut_active_pass(&mut two).unwrap();
+            two.end_render_pass().unwrap();
+            assert_eq!(one.remove_marked_draws(&[numbers[1], numbers[3]]), Some(2));
+            let begins: Vec<u32> = one.ops.iter().filter_map(|o| match *o { PlannedOp::BeginPass { desc, .. } => desc, _ => None }).collect();
+            let widths: Vec<u32> = begins.iter().map(|&d| one.arenas.pass_descs[d as usize].render_width).collect();
+            assert_eq!(widths, if aside { vec![64, 256] } else { vec![256] });
+            let first = one.ops.iter().rposition(|o| matches!(o, PlannedOp::BeginPass { .. })).unwrap();
+            assert_eq!(one.ops[..first].iter().filter(|o| matches!(o, PlannedOp::EndPass { .. })).count(), aside as usize);
+            let watches: Vec<_> = one.take_watches().into_iter().map(|w| (w.pass_id == pass, w.kind, w.first_draw, w.draws)).collect();
+            (format!("{:?}", &one.ops[first..]), format!("{:?}{:?}", one.arenas.pass_descs[0], two.arenas.pass_descs), watches)
+        };
+        assert_eq!(record(true), record(false));
+    }
+
+    #[test]
     fn a_cut_pass_goes_on_where_it_was() {
         let mut reg = ResourceRegistry::new(1, MemoryLimits::default());
         let [color, depth] = cut_test_targets(&mut reg);
