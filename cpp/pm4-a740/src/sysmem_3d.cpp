@@ -690,6 +690,12 @@ bool gen8_fast_clear_area(const NmRenderPassAttachmentDesc &att, const NmA740Ubw
     return true;
 }
 
+// The same for a compressed 16-bit depth buffer, and only if all of it is cleared.
+bool gen8_fast_clear_depth(const NmRenderPassAttachmentDesc &ds, uint32_t samples, uint32_t w, uint32_t h) {
+    return gen8_fast_clear_mode() != 0u && ds.layout == NM_LAYOUT_UBWC_4 && ds.pixel_format == NM_FMT_DEPTH16_UNORM && samples == 1u &&
+           (w == 0u || w >= ds.width) && (h == 0u || h >= ds.height) && static_cast<uint64_t>(ds.width) * ds.height >= 65536u;
+}
+
 uint32_t pack_marker(enum a6xx_marker mode) {
     if constexpr (NM_PM4_CHIP >= A8XX) return A8XX_CP_SET_MARKER_0_MODE(mode);
     return A6XX_CP_SET_MARKER_0_MODE(mode);
@@ -1175,10 +1181,12 @@ NmEmitStatus emit_sysmem_render_pass_begin_mrt(IbWriter &writer, const NmRenderP
         !pl.has_depth_stencil ||
         generic_clear_rect_aligned(pl.depth_stencil, pl.render_width, pl.render_height, eff_samples);
     const bool z_uses_generic_clear =
-        will_z_clear && use_a750_generic_clear && ds_clear_rect_ok &&
-        (pl.depth_stencil.pixel_format == NM_FMT_DEPTH16_UNORM ||
-         pl.depth_stencil.pixel_format == NM_FMT_DEPTH32_FLOAT ||
-         pl.depth_stencil.pixel_format == NM_FMT_DEPTH32_FLOAT_STENCIL8);
+        (will_z_clear && use_a750_generic_clear && ds_clear_rect_ok &&
+         (pl.depth_stencil.pixel_format == NM_FMT_DEPTH16_UNORM ||
+          pl.depth_stencil.pixel_format == NM_FMT_DEPTH32_FLOAT ||
+          pl.depth_stencil.pixel_format == NM_FMT_DEPTH32_FLOAT_STENCIL8)) ||
+        (will_z_clear && !will_s_clear && !ds_has_stencil && ds_is_ubwc && pl.reserved <= 1u && !sDisableSysmemClearClip &&
+         gen8_fast_clear_depth(pl.depth_stencil, eff_samples, pl.render_width, pl.render_height));
     const bool s_uses_generic_clear = will_s_clear && use_a750_generic_clear && ds_clear_rect_ok;
     const bool gen_ds_clear = z_uses_generic_clear || s_uses_generic_clear;
 

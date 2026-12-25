@@ -1,10 +1,11 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// gen8 (Adreno 810) only, build with -DNM_PM4_CHIP=A8XX: how a direct pass clears its color target. The test plays the commands: every
+// gen8 (Adreno 810) only, build with -DNM_PM4_CHIP=A8XX: how a direct pass clears its targets. The test plays the commands: every
 // CP_BLIT and every clear of the resolve engine is laid on a map of the picture. Whatever NATIVE_METAL_A810_FAST_CLEAR says, each pixel of
 // the pass gets the clear color once, no pixel outside does, the two ways of clearing agree on the color, and caches and waits are in order.
 
 #undef NDEBUG
 #include <cassert>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -113,8 +114,9 @@ struct Shot {
     uint32_t load = NM_LOAD_ACTION_CLEAR;
     bool before = false;    // a pass before it has drawn to the same picture
     uint32_t second = 0;    // a second color target, cleared too, to another color: 1 compressed, 2 linear
-    bool depth = false;     // a depth target, cleared
+    uint32_t depth = 0;     // a depth target, cleared: 1 as every app's, 2 compressed and of 16 bits, as the wallpaper's (NATIVE_METAL_A810_DEPTH_UBWC)
     bool shown = false;     // the display reads the first color target
+    float far = 1;          // the depth it is cleared to
 };
 
 constexpr uint64_t kPicture = 0x1C0000000ull, kOther = 0x1C8000000ull, kSecond = 0x1D0000000ull, kDepth = 0x1E0000000ull;
@@ -142,8 +144,11 @@ std::vector<uint32_t> emit(const Shot &s) {
     }
     if (s.depth) {
         NmA740Tiled63Layout d{};
+        NmA740Ubwc4Layout z{};
         assert(nm_a740_compute_tiled63_layout(s.tw, s.th, NM_FMT_DEPTH32_FLOAT, 1u, 1u, &d) == NM_EMIT_OK);
-        ress.push_back(make_res(3, NM_RES_TEXTURE_2D, kDepth, d.total_bo_bytes, gen, NM_FMT_DEPTH32_FLOAT, s.tw, s.th, d.pixel_pitch, NM_LAYOUT_TILED_6_3));
+        assert(nm_a740_compute_ubwc4_layout(s.tw, s.th, NM_FMT_DEPTH16_UNORM, 1u, 1u, 1u, &z) == NM_EMIT_OK);
+        ress.push_back(s.depth == 2u ? make_res(3, NM_RES_TEXTURE_2D, kDepth, z.total_bo_bytes, gen, NM_FMT_DEPTH16_UNORM, s.tw, s.th, z.pixel_pitch, NM_LAYOUT_UBWC_4)
+                                     : make_res(3, NM_RES_TEXTURE_2D, kDepth, d.total_bo_bytes, gen, NM_FMT_DEPTH32_FLOAT, s.tw, s.th, d.pixel_pitch, NM_LAYOUT_TILED_6_3));
     }
     const uint32_t other = static_cast<uint32_t>(ress.size()), shaders = other + 1u;
     ress.push_back(make_res(4, NM_RES_TEXTURE_2D, kOther, bytes, gen, s.format, s.tw, s.th, stride, s.layout));
@@ -217,8 +222,13 @@ std::vector<uint32_t> emit(const Shot &s) {
         };
         if (target == 0u && load == s.load) {  // the pass itself, not the one before it
             if (s.second) { rp.color_count = 2; also(rp.colors[1], kSecondColor); }
-            const float far[4] = {1, 0, 0, 0};
+            const float far[4] = {s.far, 0, 0, 0};
             if (s.depth) { rp.has_depth_stencil = 1; also(rp.depth_stencil, far); }
+        } else if (target == 0u && s.depth == 2u) {  // the pass before has drawn to the same depth buffer
+            const float far[4] = {0, 0, 0, 0};
+            rp.has_depth_stencil = 1;
+            also(rp.depth_stencil, far);
+            rp.depth_stencil.load_action = NM_LOAD_ACTION_LOAD;
         }
         auto &bp = cmd(NM_CMD_BEGIN_PASS);
         bp.resource_start = target;
@@ -287,15 +297,19 @@ Seen play(const Shot &s, const std::vector<uint32_t> &words, uint64_t aim) {
     uint32_t draws = 0;
     const uint32_t first = s.before ? 1u : 0u;  // draws before the pass
     bool barrier_clean = false, forgot = false;
+    bool deep = s.before && s.depth == 2u, deep_cleaned = false, deep_valid = deep;  // the same for lines of the depth buffer in the depth cache
     auto wide = [&](uint32_t at) { return reg[at] | static_cast<uint64_t>(reg[at + 1u]) << 32u; };
     NmA740Ubwc4Layout u{}, u2{};
     if (s.layout == NM_LAYOUT_UBWC_4) assert(nm_a740_compute_ubwc4_layout(s.tw, s.th, s.format, 1u, 1u, 1u, &u) == NM_EMIT_OK);
     assert(nm_a740_compute_ubwc4_layout(s.tw, s.th, NM_FMT_BGRA8_UNORM, 1u, 1u, 1u, &u2) == NM_EMIT_OK);
+    NmA740Ubwc4Layout z{};
+    if (s.depth == 2u) assert(nm_a740_compute_ubwc4_layout(s.tw, s.th, NM_FMT_DEPTH16_UNORM, 1u, 1u, 1u, &z) == NM_EMIT_OK);
     auto place = [&](uint64_t at) {  // is this clear for the target we look at? It must be for one of them.
         const bool first = at == kPicture + (s.layout == NM_LAYOUT_UBWC_4 ? u.pixel_offset : 0u);
         const bool second = s.second && at == kSecond + (s.second == 1u ? u2.pixel_offset : 0u);
-        if (!first && !second && !(s.depth && at == kDepth)) r.target = false;
-        return aim == kPicture ? first : second;
+        const bool third = s.depth && at == kDepth + z.pixel_offset;
+        if (!first && !second && !third) r.target = false;
+        return aim == kPicture ? first : aim == kSecond ? second : third;
     };
     auto clear = [&](uint32_t x0, uint32_t y0, uint32_t x1, uint32_t y1, uint64_t &count) {
         for (uint32_t y = y0; y <= y1 && y < s.th; ++y)
@@ -314,7 +328,7 @@ Seen play(const Shot &s, const std::vector<uint32_t> &words, uint64_t aim) {
             if (draws == first + s.draws + 1u) { r.read = forgot; done = true; }
             dirty = true;
         }
-        if (op == CP_WAIT_FOR_IDLE) { if (open_clean) open = open_clean = false; if (cleaned) { cleaned = false; dirty = false; } }
+        if (op == CP_WAIT_FOR_IDLE) { if (open_clean) open = open_clean = false; if (cleaned) { cleaned = false; dirty = false; } if (deep_cleaned) deep_cleaned = deep = false; }
         if (op == CP_BLIT) dirty = valid = true;
         if (op == CP_BLIT && place(wide(REG_A6XX_RB_A2D_DEST_BUFFER_INFO + 1u))) {
             ++r.blits;
@@ -324,7 +338,8 @@ Seen play(const Shot &s, const std::vector<uint32_t> &words, uint64_t aim) {
             uint32_t v[4];
             for (uint32_t k = 0; k < 4u; ++k) v[k] = reg[REG_A6XX_RB_A2D_CLEAR_COLOR_DW0 + k];
             c = v;
-            r.colors.push_back(half ? (c[0] | c[1] << 16u) | static_cast<uint64_t>(c[2] | c[3] << 16u) << 32u : packed8(c));
+            if (aim == kDepth) { float f; std::memcpy(&f, c, 4); r.colors.push_back(static_cast<uint64_t>(std::lround(f * 65535.0f))); }
+            else r.colors.push_back(half ? (c[0] | c[1] << 16u) | static_cast<uint64_t>(c[2] | c[3] << 16u) << 32u : packed8(c));
             flags[0] = wide(REG_A6XX_RB_A2D_DEST_FLAG_BUFFER_BASE);
         }
         if (op == CP_EVENT_WRITE7) {
@@ -333,7 +348,8 @@ Seen play(const Shot &s, const std::vector<uint32_t> &words, uint64_t aim) {
                 open = true;
                 ended = false;
                 if ((reg[REG_A6XX_RB_RESOLVE_OPERATION] & 3u) != BLIT_EVENT_CLEAR || reg[REG_A7XX_RB_CLEAR_TARGET] != CLEAR_MODE_SYSMEM) r.order = false;
-                if (dirty || valid) r.order = false;  // the color cache could later write old lines over it
+                const bool z_now = (reg[REG_A6XX_RB_RESOLVE_OPERATION] & A6XX_RB_RESOLVE_OPERATION_DEPTH) != 0u;
+                if (z_now ? deep || deep_valid : dirty || valid) r.order = false;  // the cache could later write old lines over it
             }
             if (ev == CCU_RESOLVE && place(wide(REG_A6XX_RB_RESOLVE_SYSTEM_BUFFER_INFO + 1u))) {
                 ++r.events;
@@ -347,11 +363,13 @@ Seen play(const Shot &s, const std::vector<uint32_t> &words, uint64_t aim) {
             if (ev == CCU_RESOLVE_CLEAN && ended) open_clean = open;
             if (ev == CCU_CLEAN_COLOR || ev == CCU_FLUSH_COLOR) { cleaned = true; barrier_clean = true; }
             if (ev == CCU_INVALIDATE_COLOR && (cleaned || !dirty)) valid = false;
+            if (ev == CCU_CLEAN_DEPTH || ev == CCU_FLUSH_DEPTH) deep_cleaned = true;
+            if (ev == CCU_INVALIDATE_DEPTH && (deep_cleaned || !deep)) deep_valid = false;
             if (!done && draws == first + s.draws && !open && ev == CACHE_INVALIDATE7 && (barrier_clean || !s.draws)) forgot = true;
         }
         i += 1u + cnt;
     }
-    const bool compressed = aim == kPicture ? s.layout == NM_LAYOUT_UBWC_4 : s.second == 1u;
+    const bool compressed = aim == kPicture ? s.layout == NM_LAYOUT_UBWC_4 : aim == kDepth ? s.depth == 2u : s.second == 1u;
     for (int k = 0; k < 2; ++k) if ((k ? r.events : r.blits) != 0u && compressed && flags[k] != aim) r.target = false;
     return r;
 }
@@ -365,9 +383,10 @@ bool look(const char *name, const Shot &s, bool may, bool quiet = false, uint64_
     const bool clears = s.load == NM_LOAD_ACTION_CLEAR;
     for (uint32_t y = 0; y < s.th; ++y) for (uint32_t x = 0; x < s.tw; ++x) once = once && r.times[static_cast<size_t>(y) * s.tw + x] == (clears && x < s.w && y < s.h);
     bool same = true;
-    for (uint64_t c : r.colors) same = same && c == r.colors[0] && (aim == kPicture || c == 0xFFBF4080u || c == 0xFF8040BFu);
+    for (uint64_t c : r.colors) same = same && c == r.colors[0] && (aim != kSecond || c == 0xFFBF4080u || c == 0xFF8040BFu) &&
+                                       (aim != kDepth || c == static_cast<uint64_t>(std::lround(s.far * 65535.0f)));
     const bool fast = may && mode() != 0u;
-    const bool edge = (s.w < s.tw && s.w % 16u) || (s.h < s.th && s.h % 4u);
+    const bool edge = aim != kDepth && ((s.w < s.tw && s.w % 16u) || (s.h < s.th && s.h % 4u));  // of a depth buffer the engine clears all or nothing
     const bool way = r.events == (fast ? 1u : 0u) && (r.blits == 0u) == (!clears || (fast && (mode() == 2u || !edge))) &&
                      (!fast || r.pixels < 16ull * s.h + 4ull * s.w);
     const bool pass = once && same && way && r.order && r.target && r.read;
@@ -375,6 +394,8 @@ bool look(const char *name, const Shot &s, bool may, bool quiet = false, uint64_
         std::printf("%s %s: %u events %llu pixels, %u blits %llu pixels; once %d color %d order %d target %d read after %d\n", pass ? "PASS" : "FAIL", name, r.events,
                     (unsigned long long)r.engine, r.blits, (unsigned long long)r.pixels, once, same, r.order, r.target, r.read);
     if (s.second && aim == kPicture) return look((std::string(name) + ", the second target").c_str(), s, s.second == 1u, quiet, kSecond) && pass;
+    if (s.depth == 2u && aim == kPicture)
+        return look((std::string(name) + ", its depth").c_str(), s, s.w >= s.tw && s.h >= s.th && static_cast<uint64_t>(s.tw) * s.th >= 65536u, quiet, kDepth) && pass;
     return pass;
 }
 
@@ -406,6 +427,15 @@ int main() {
     ok = look("the display reads it: as before", {1170, 2592, 1170, 2592, B, U, {0, 0, 0, 1}, 3, NM_LOAD_ACTION_CLEAR, false, 0, false, true}, false) && ok;
     ok = look("the display reads it, no draw, over what was drawn", {1170, 2592, 1170, 2592, NM_FMT_BGRA8_UNORM_SRGB, U, {0, 0, 0, 1}, 0, NM_LOAD_ACTION_CLEAR, true, 0, false, true}, false) && ok;
     ok = look("the display reads the first of two", {1170, 2592, 1170, 2592, B, U, {0, 0, 0, 1}, 1, NM_LOAD_ACTION_CLEAR, false, 1, true, true}, false) && ok;
+    const uint32_t C = NM_LOAD_ACTION_CLEAR;
+    ok = look("the wallpaper: a surface, a compressed depth buffer", {1170, 2592, 1170, 2592, B, NM_LAYOUT_LINEAR, {0, 0, 0, 0}, 6, C, false, 0, 2, false, 0}, false) && ok;
+    ok = look("again, over what the picture before has drawn", {1170, 2592, 1170, 2592, B, NM_LAYOUT_LINEAR, {0, 0, 0, 0}, 6, C, true, 0, 2, false, 0}, false) && ok;
+    ok = look("both compressed, cleared to 1", {1170, 2592, 1170, 2592, B, U, {0, 0, 0, 0}, 2, C, true, 0, 2, false, 1}, true) && ok;
+    ok = look("two targets and a depth of 0.3", {633, 1071, 633, 1071, B, U, {0, 0, 0, 1}, 1, C, false, 1, 2, false, 0.3f}, true) && ok;
+    ok = look("a part of a compressed depth buffer: as before", {640, 1024, 1216, 2624, B, U, {0, 0, 0, 0}, 1, C, true, 0, 2, false, 0}, true) && ok;
+    ok = look("only narrower than its depth buffer", {640, 2624, 1216, 2624, B, U, {0, 0, 0, 0}, 1, C, false, 0, 2, false, 0}, true) && ok;
+    ok = look("only lower than its depth buffer", {1216, 1024, 1216, 2624, B, U, {0, 0, 0, 0}, 1, C, false, 0, 2, false, 0}, true) && ok;
+    ok = look("a small one: as before", {200, 200, 200, 200, B, NM_LAYOUT_LINEAR, {0, 0, 0, 0}, 1, C, false, 0, 2, false, 0}, false) && ok;
     std::mt19937 rng(5);
     std::uniform_real_distribution<float> f(-0.1f, 1.1f);
     uint32_t good = 0;

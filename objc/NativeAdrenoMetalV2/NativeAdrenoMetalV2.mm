@@ -1185,6 +1185,19 @@ static inline BOOL nm_v2_single_sample_enabled(uint32_t chipId) {
     }
     return (chipId == NM_ADRENO750_CHIP_ID) ? NO : YES;
 }
+// NATIVE_METAL_A810_DEPTH_UBWC, Adreno 810, 0 turns it off: a memoryless 16-bit depth buffer is compressed, so that the resolve engine clears it block by block instead of
+// pixel by pixel (sysmem_3d.cpp). Only memoryless ones: they live inside their pass, and neither a shader nor a copy can ever see them. The wallpaper's process
+// gets no variables; NM_A810_DEPTH_UBWC_DEFAULT decides there.
+#ifndef NM_A810_DEPTH_UBWC_DEFAULT
+#define NM_A810_DEPTH_UBWC_DEFAULT 1
+#endif
+static inline bool nm_v2_gen8_depth_ubwc(void) {
+    static const bool sOn = [] {
+        const char *e = getenv("NATIVE_METAL_A810_DEPTH_UBWC");
+        return e && (e[0] == '0' || e[0] == '1') && !e[1] ? e[0] == '1' : NM_A810_DEPTH_UBWC_DEFAULT != 0;
+    }();
+    return sOn;
+}
 static inline NSUInteger nm_v2_effective_sample_count(NSUInteger requested, uint32_t chipId) {
     const NSUInteger s = requested ? requested : 1;
     return (nm_v2_single_sample_enabled(chipId) && s > 1) ? 1 : s;
@@ -44350,7 +44363,7 @@ static void nm_v2_log_nil_tex(const char *method, const char *reason,
     });
     // Adreno 810 (gen8): UBWC only for the simplest case first -- private, single-sampled 8-bit RGBA/BGRA, RGBA16F and RGB10A2
     // render targets that
-    // no shader writes (no depth, no storage textures). The layout, RB flag registers and gen8 descriptor translation are
+    // no shader writes (no storage textures; of depth only what nm_v2_gen8_depth_ubwc says). The layout, RB flag registers and gen8 descriptor translation are
     // shared with the A740. Boot nm3 showed artifacts with UBWC on, but that build also had the gen8 immediates bug (fixed
     // in nm26), so it is tried again (2026-12-07).
     BOOL ubwcGen8Restricted = NO;
@@ -44532,6 +44545,7 @@ static void nm_v2_log_nil_tex(const char *method, const char *reason,
                          MTLTextureUsagePixelFormatView)) == 0));
     NmA740Ubwc4Layout ubwc{};
     const BOOL ubwcGen8Ok = !ubwcGen8Restricted ||
+        (fmt == NM_FMT_DEPTH16_UNORM && desc.storageMode == MTLStorageModeMemoryless && sampleCount == 1 && nm_v2_gen8_depth_ubwc()) ||
         (!isDepthStencil &&
          (desc.usage & MTLTextureUsageRenderTarget) != 0 && (desc.usage & MTLTextureUsageShaderWrite) == 0 &&
          (fmt == NM_FMT_BGRA8_UNORM || fmt == NM_FMT_BGRA8_UNORM_SRGB ||
