@@ -249,7 +249,9 @@ static void draw(std::map<uint32_t, uint32_t> &r, uint32_t vertices) {
 }
 static std::map<uint64_t, Range> sFlags;   // of compressed memory: where they have ever been set, which happens once, with a clear of the memory behind them
 static uint32_t sFirst;                    // how often
+static bool (*sOtherBlit)(std::map<uint32_t, uint32_t> &r);
 static void blit(std::map<uint32_t, uint32_t> &r) {
+    if (sOtherBlit && sOtherBlit(r)) return;
     const uint32_t out = r[0x8c17] & 0xff, x0 = r[0x8505] & 0x3fff, y0 = r[0x8505] >> 16 & 0x3fff, x1 = r[0x8506] & 0x3fff, y1 = r[0x8506] >> 16 & 0x3fff;
     const uint32_t bpp = out == 0x82 || out == 0x83 || out == 0x84 ? 16 : out == 0x67 || out == 0x68 || out == 0x65 ? 8 : size(out);
     const Image to = {r[0x8c18] | (uint64_t)r[0x8c19] << 32, 0, y1 + 1, out, (r[0x8c1a] & 0xffff) << 6, true};

@@ -19473,6 +19473,33 @@ static inline BOOL nm_v2_has_16bit_tiled63_view_hazard(MTLTextureDescriptor *des
     }
 }
 
+// NATIVE_METAL_TILES_READ, Adreno 810: a texture that only shaders read, and the CPU never sees, lies in tiles instead of rows. A shader that walks through it at an
+// angle finds its neighbours in the same cache line. 0: rows, as before. 1, the default: 2D from 256x256 to 8192x8192, with or without smaller levels, one layer, the formats below, as
+// MTKTextureLoader makes them; anything up to 64 KiB stays in rows, and so does a width whose rows are no multiple of 64 bytes: a copy from tight rows in a buffer
+// would first be packed anew by the CPU, 10 ms for 2044x2048 of RGBA8 (copyFromBuffer:, the staging slice). 2, for nm-gpubench: other formats, blocks and layers
+// and any width too. The wallpaper's process gets no variables, NM_TILES_READ_DEFAULT decides there.
+#ifndef NM_TILES_READ_DEFAULT
+#define NM_TILES_READ_DEFAULT 1
+#endif
+static inline BOOL nm_v2_tiled_to_read(MTLTextureDescriptor *desc, uint16_t fmt, NSUInteger samples, NSUInteger layers, uint32_t chipId) {
+    static const int sOn = [] {
+        const char *e = getenv("NATIVE_METAL_TILES_READ");
+        return e && e[0] >= '0' && e[0] <= '2' && !e[1] ? e[0] - '0' : NM_TILES_READ_DEFAULT;
+    }();
+    if (!sOn || chipId != NM_ADRENO810_CHIP_ID || desc.storageMode != MTLStorageModePrivate || desc.usage != MTLTextureUsageShaderRead || !desc.allowGPUOptimizedContents ||
+        samples != 1 || desc.width < 256 || desc.height < 256 || desc.width > 8192 || desc.height > 8192) return NO;
+    const uint64_t bytes = (uint64_t)((desc.width + nm_v2_block_width(fmt) - 1u) / nm_v2_block_width(fmt)) *
+                           ((desc.height + nm_v2_block_height(fmt) - 1u) / nm_v2_block_height(fmt)) * nm_v2_block_size_bytes(fmt);
+    if (bytes <= kNMV2SmallBufMaxAllocBytes) return NO;
+    if (sOn == 2) return nm_v2_is_tiled63_color_tex_type(desc.textureType) && !nm_v2_is_depth_stencil_format(fmt);
+    if (desc.textureType != MTLTextureType2D || layers != 1 || (desc.width * nm_v2_block_size_bytes(fmt) & 63u) != 0u) return NO;
+    switch (fmt) {
+        case NM_FMT_R8_UNORM: case NM_FMT_RG8_UNORM: case NM_FMT_RGBA8_UNORM: case NM_FMT_RGBA8_UNORM_SRGB: case NM_FMT_BGRA8_UNORM: case NM_FMT_BGRA8_UNORM_SRGB:
+        case NM_FMT_RGBA16_FLOAT: return YES;
+        default: return NO;
+    }
+}
+
 static inline BOOL nm_v2_small_cs_tile63_enabled(uint32_t chipId) {
     static const int sEnv = []() -> int {
         const char *e = getenv("NM_A750_SMALL_CS_TILE63");
@@ -20547,6 +20574,9 @@ static NMV2TransientBO *nm_v2_alloc_pooled_staging_bo_state(NMV2DeviceState *st,
                                         bo->_res.token_kind, bo->_res.token_flags);
     }
     bo->_highWaterBytes = clampedAlloc;
+#if NM_V2_HOST_TEST
+    if (gNMV2HostTransient) gNMV2HostTransient(bo->_res.gpu_va, bo->_res.cpu_ptr, bo->_res.size_bytes);
+#endif
     return bo;
 }
 static inline NMV2TransientBO *nm_v2_alloc_pooled_staging_bo(id<MTLDevice> device,
@@ -34380,7 +34410,7 @@ static BOOL nm_v2_blit_level_geometry(NMV2Texture *t, NSUInteger level, NSUInteg
     const BOOL dstDirectOk =
         !d->_parentTexture ||
         (d->_layout == NM_LAYOUT_UBWC_4 && d->_ubwcFlagVa != 0ULL && d->_ubwcPixelVa != 0ULL);
-    // Blocks that got here have other room at the end or between their rows in the two textures: also rectangles.
+    // Blocks that got here lie differently in the two textures, in rows and in tiles or with other room at the end or between their rows: also rectangles.
     if (isFullLevel0Slice0 && nm_v2_is_bc_format(sFmtFast) == 0u && !d->_gpuReadOnly && srcDirectOk && dstDirectOk) {
         if (isMsaaOrDsCopy) {
             nm_v2_diag_logf("copyFromTexture DS/MSAA mismatch s=(fmt=%u lay=%u %lux%lu samp=%lu sz=%llu) d=(fmt=%u lay=%u %lux%lu samp=%lu sz=%llu)",
@@ -45499,7 +45529,7 @@ static void nm_v2_log_nil_tex(const char *method, const char *reason,
         NmV2LinearMipLayout mipLayout{};
         uint16_t chosenLayout = NM_LAYOUT_LINEAR;
         int32_t mrc = NM_V2_ERR_UNSUPPORTED;
-        if (nm_v2_tiled63_mips_enabled(chipId) &&
+        if ((nm_v2_tiled63_mips_enabled(chipId) || nm_v2_tiled_to_read(desc, fmt, sampleCount, layers, chipId)) &&
             nm_v2_is_tiled63_color_tex_type(desc.textureType) &&
             (desc.width >= 16 || desc.height >= 16) &&
             !nm_v2_has_16bit_tiled63_view_hazard(desc, fmt)) {
@@ -45603,7 +45633,8 @@ static void nm_v2_log_nil_tex(const char *method, const char *reason,
     // or non-UBWC Private/RT formats >= 16x16) use TILE6_3 macrotile layout. Small Shared UI glyphs
     // stay on the fast linear small-slab path below.
     const BOOL isBc = (nm_v2_is_bc_format(fmt) != 0u);
-    if (nm_v2_tiled63_mips_enabled(chipId) && sampleCount == 1 && !is3D && mips == 1 && layers == 1 &&
+    const BOOL toRead = !is3D && nm_v2_tiled_to_read(desc, fmt, sampleCount, layers, chipId);
+    if ((toRead || nm_v2_tiled63_mips_enabled(chipId)) && sampleCount == 1 && !is3D && mips == 1 && layers == 1 &&
         nm_v2_is_tiled63_color_tex_type(desc.textureType) &&
         desc.width >= 16 && desc.height >= 16 &&
         !nm_v2_has_16bit_tiled63_view_hazard(desc, fmt) &&
@@ -45614,7 +45645,7 @@ static void nm_v2_log_nil_tex(const char *method, const char *reason,
             NmV2ResourceInfo info{};
             uint64_t poolEpoch = 0ULL;
             const BOOL colorPrivRt = isPrivOrMem && ((desc.usage & MTLTextureUsageRenderTarget) != 0);
-            const BOOL isSmallColorT63 = tiled.total_bo_bytes <= (256ULL << 10);
+            const BOOL isSmallColorT63 = !toRead && tiled.total_bo_bytes <= (256ULL << 10);  // toRead: not mapped, as in rows
             const BOOL poolEligible = (!isBc && !skipPrivPool &&
                 tiled.total_bo_bytes >= kNMV2OwnedPoolTexMinBytes &&
                 tiled.total_bo_bytes <= nm_v2_owned_tex_pool_max_single_bytes());
