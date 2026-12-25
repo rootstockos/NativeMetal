@@ -11730,7 +11730,11 @@ fn batch_commit_impl(
             });
             let mut pre_pid: Option<(&'static str, u64, bool, bool)> = None;
             let mut pre_global = false;
-            if prof_mode == 0u32 {
+            // The files are only looked for with NM_V2_PROF_TRIGGERS=1: each look is a kernel call in the middle of a frame.
+            static TRIGGERS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            let triggers = *TRIGGERS
+                .get_or_init(|| matches!(std::env::var("NM_V2_PROF_TRIGGERS").as_deref(), Ok(v) if !v.is_empty() && v != "0"));
+            if prof_mode == 0u32 && triggers {
                 let approx_sub = d.submit_seq_atomic.load(Ordering::Relaxed);
                 if approx_sub % 10 == 0 {
                     static PID_TRIGGER_PATH: std::sync::OnceLock<String> = std::sync::OnceLock::new();

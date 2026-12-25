@@ -2548,6 +2548,7 @@ static bool nm_v2_trace_dpu_ios() {
 
 // ============================================================================
 // Trigger-gated per-API CPU breakdown profiler (`/tmp/nm_cpuprof_trigger_<pid>`)
+// The render server looks for the file only with NM_V2_PROF_TRIGGERS=1 in its environment.
 // Zero overhead when inactive (single relaxed atomic check).
 // ============================================================================
 enum NMV2CpuProfBucket : uint32_t {
@@ -2848,7 +2849,11 @@ static void nm_v2_sample_maybe_start(void) {
 }
 
 static void nm_v2_cpuprof_on_commit(void) {
-    if (!nm_v2_is_window_server_proc()) return;
+    static const bool sTriggers = [] {
+        const char *v = getenv("NM_V2_PROF_TRIGGERS");
+        return v && v[0] != '\0' && v[0] != '0' && nm_v2_is_window_server_proc();
+    }();
+    if (!sTriggers) return;
     if (!gNmCpuProf.active.load(std::memory_order_relaxed)) {
         const uint64_t n = gNmCpuProf.pollCounter.fetch_add(1u, std::memory_order_relaxed);
         if ((n & 7u) != 0u) return;
