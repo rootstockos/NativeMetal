@@ -954,6 +954,13 @@ impl ResourceRegistry {
         Ok(token)
     }
 
+    /// The display unit decodes this memory too. Before any view of it is made: views copy the flag.
+    pub fn set_display_reads(&mut self, token_id: u64) -> bool {
+        let Some(r) = self.resources.get_mut(&token_id) else { return false };
+        r.descriptor.visibility.capability_flags |= visibility_flags::DISPLAY_READS;
+        true
+    }
+
     pub fn set_needs_ubwc_flag_init(&mut self, token_id: u64, needed: bool) {
         if let Some(r) = self.resources.get_mut(&token_id) {
             r.needs_ubwc_flag_init = needed;

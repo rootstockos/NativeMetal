@@ -7,7 +7,7 @@ The test binary links:
   * the pm4-a740 sources,
   * NativeAdrenoMetalV2.mm compiled with `-DNM_V2_HOST_TEST=1 -DNM_V2_NO_AIR_COMPILER=1`,
   * objc/NativeAdrenoMetalV2/tests/nmv2_objc_runtime_test.mm, and in programs of their own nmv2_screen_surface_test.mm,
-    nmv2_atlas_test.mm, nmv2_xr10_test.mm, nmv2_video_test.mm, nmv2_cpu_writes_test.mm, nmv2_surface_wait_test.mm, nmv2_cut_test.mm, nmv2_drop_hidden_test.mm and nmv2_repeats_test.mm
+    nmv2_atlas_test.mm, nmv2_xr10_test.mm, nmv2_video_test.mm, nmv2_cpu_writes_test.mm, nmv2_surface_wait_test.mm, nmv2_display_clear_test.mm, nmv2_cut_test.mm, nmv2_drop_hidden_test.mm and nmv2_repeats_test.mm
     (these two also need this Mac's own GPU),
 against the host SDK's Metal.framework, so no Adreno hardware or kernel extension is needed.
 cpp/pm4-a740/tests/pm4_gen8_descriptors_test.cpp needs nothing but the pm4-a740 sources and runs first.
@@ -150,7 +150,7 @@ def main() -> int:
 
         # Their own processes, and by their name the render server. How passes are drawn depends on the chip, so one is built for the A810.
         *objs, runtime_obj, screen_obj = compile_all("a740", ["nmv2_objc_runtime_test.mm", "nmv2_screen_surface_test.mm"], [])
-        *drop_objs, drop_obj, atlas_obj, xr10_obj, repeats_obj, cut_obj, video_obj, cpu_obj, wait_obj = compile_all("a810", ["nmv2_drop_hidden_test.mm", "nmv2_atlas_test.mm", "nmv2_xr10_test.mm", "nmv2_repeats_test.mm", "nmv2_cut_test.mm", "nmv2_video_test.mm", "nmv2_cpu_writes_test.mm", "nmv2_surface_wait_test.mm"], ["-DNM_PM4_CHIP=A8XX", "-DNM_DEFAULT_CHIP_ID=0x44010000u"])
+        *drop_objs, drop_obj, atlas_obj, xr10_obj, repeats_obj, cut_obj, video_obj, cpu_obj, wait_obj, display_obj = compile_all("a810", ["nmv2_drop_hidden_test.mm", "nmv2_atlas_test.mm", "nmv2_xr10_test.mm", "nmv2_repeats_test.mm", "nmv2_cut_test.mm", "nmv2_video_test.mm", "nmv2_cpu_writes_test.mm", "nmv2_surface_wait_test.mm", "nmv2_display_clear_test.mm"], ["-DNM_PM4_CHIP=A8XX", "-DNM_DEFAULT_CHIP_ID=0x44010000u"])
 
         words = td_path / "pm4_gen8_descriptors_test"
         run(clang + ["-DNM_PM4_CHIP=A8XX", str(pm4_dir / "tests" / (words.name + ".cpp")),
@@ -187,7 +187,7 @@ def main() -> int:
                     mesa_libs += [f"-L{zdir}", "-lzstd"]
                     break
 
-        for name, test_objs in (("backboardd", [screen_obj, *objs]), ("drop/backboardd", [drop_obj, *drop_objs]),
+        for name, test_objs in (("backboardd", [screen_obj, *objs]), ("drop/backboardd", [drop_obj, *drop_objs]), ("display/backboardd", [display_obj, *drop_objs]),
                                 ("nmv2_atlas_test", [atlas_obj, *drop_objs]),
                                 ("nmv2_xr10_test", [xr10_obj, *drop_objs]),
                                 ("nmv2_video_test", [video_obj, *drop_objs]),
@@ -230,6 +230,9 @@ def main() -> int:
             if name == "nmv2_cpu_writes_test":
                 for mode in ("0", "2"):  # left alone, and only counted; without the variable they are written back
                     run(["env", f"NATIVE_METAL_CLEAN_CPU_WRITES={mode}", str(bin_path)])
+            if name == "display/backboardd":
+                for mode in ("0", "2"):
+                    run(["env", f"NATIVE_METAL_A810_FAST_CLEAR={mode}", str(bin_path)])
             if name == "nmv2_surface_wait_test":
                 run(["env", "NATIVE_METAL_SURFACE_WAIT=0", str(bin_path)])
                 run(["env", "NATIVE_METAL_SURFACE_WAIT_DEFAULT=0", str(bin_path)])

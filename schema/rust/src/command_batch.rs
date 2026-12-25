@@ -248,6 +248,8 @@ pub mod attachment_flags {
     pub const STENCIL_STORE_SHIFT: u32 = 2;
     pub const STENCIL_STORE_MASK: u32 = 0x3;
     pub const HAS_STENCIL_ACTIONS: u32 = 1 << 4;
+    /// Color targets only, which have no stencil bits: `visibility_flags::DISPLAY_READS`.
+    pub const DISPLAY_READS: u32 = 1 << 0;
     pub const HAS_RESOLVE_TARGET: u32 = 1 << 5;
     pub const HAS_SEPARATE_STENCIL: u32 = 1 << 6;
     pub const HAS_UBWC_SLICE: u32 = 1 << 7;

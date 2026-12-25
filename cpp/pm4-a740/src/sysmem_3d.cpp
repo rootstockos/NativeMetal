@@ -654,6 +654,42 @@ bool can_use_a750_generic_clear_color(const NmRenderPassAttachmentDesc &att,
     return true;
 }
 
+// NATIVE_METAL_A810_FAST_CLEAR, gen8 only: a compressed color target of a direct pass is cleared by the resolve engine, which writes
+// the flags of a whole block instead of its pixels (Mesa: has_generic_clear).
+// 1, the default: whole blocks that way, what is left of the area at its right and bottom edge pixel by pixel. 2: all of it, as Mesa does. 0: none.
+uint32_t gen8_fast_clear_mode() {
+    if constexpr (!IbWriter::kGen8) return 0u;
+    static const uint32_t mode = []() -> uint32_t {
+        const char *e = getenv("NATIVE_METAL_A810_FAST_CLEAR");
+        return e && (e[0] == '0' || e[0] == '2') && e[1] == '\0' ? static_cast<uint32_t>(e[0] - '0') : 1u;
+    }();
+    return mode;
+}
+
+struct ClearRect { uint32_t x0, y0, x1, y1; };  // x1, y1: first pixel outside
+
+// The part of a w x h clear from 0,0 the resolve engine may do; false: none. An area that ends at the picture's edge ends in padding, so
+// its last blocks are whole. Pictures below 64 K pixels are not worth the wait it needs. Only the formats the bench compares; never RG8 (Mesa:
+// r8g8_faulty_fast_clear_quirk). Never a picture the display reads: nobody has shown that its decoder
+// knows these blocks.
+bool gen8_fast_clear_area(const NmRenderPassAttachmentDesc &att, const NmA740Ubwc4Layout &ubwc,
+                          uint32_t samples, uint32_t w, uint32_t h, ClearRect *area) {
+    const uint32_t mode = gen8_fast_clear_mode();
+    if (mode == 0u || att.layout != NM_LAYOUT_UBWC_4 || (att.flags & NM_ATT_FLAG_DISPLAY_READS) != 0u || samples != 1u ||
+        (att.pixel_format != NM_FMT_BGRA8_UNORM && att.pixel_format != NM_FMT_RGBA8_UNORM && att.pixel_format != NM_FMT_BGRA8_UNORM_SRGB &&
+         att.pixel_format != NM_FMT_RGBA8_UNORM_SRGB && att.pixel_format != NM_FMT_RGBA16_FLOAT) ||
+        ubwc.block_width == 0u || ubwc.block_height == 0u) {
+        return false;
+    }
+    if (mode == 1u) {
+        if (w < att.width) w -= w % ubwc.block_width;
+        if (h < att.height) h -= h % ubwc.block_height;
+    }
+    if (static_cast<uint64_t>(w) * h < 65536u) return false;
+    *area = {0u, 0u, w, h};
+    return true;
+}
+
 uint32_t pack_marker(enum a6xx_marker mode) {
     if constexpr (NM_PM4_CHIP >= A8XX) return A8XX_CP_SET_MARKER_0_MODE(mode);
     return A6XX_CP_SET_MARKER_0_MODE(mode);
@@ -1108,7 +1144,12 @@ NmEmitStatus emit_sysmem_render_pass_begin_mrt(IbWriter &writer, const NmRenderP
         return e && e[0] != '\0' && e[0] != '0';
     }();
     const bool use_a750_generic_clear = writer.is_a750() && !sDisableA750GenericClear;
+    static const bool sDisableSysmemClearClip = []() {
+        const char *e = getenv("NATIVE_METAL_DISABLE_SYSMEM_CLEAR_CLIP");
+        return e && e[0] != '\0' && e[0] != '0';
+    }();
     bool color_uses_generic_clear[8] = {};
+    ClearRect fast_area[8]{};
     bool gen_color_clear = false;
     const uint32_t eff_samples = pl.sample_count > 0u ? pl.sample_count : 1u;
     for (uint32_t i = 0; i < pl.color_count; ++i) {
@@ -1116,6 +1157,12 @@ NmEmitStatus emit_sysmem_render_pass_begin_mrt(IbWriter &writer, const NmRenderP
         if (att.pixel_format != NM_FMT_NONE && att.load_action == NM_LOAD_ACTION_CLEAR &&
             use_a750_generic_clear &&
             can_use_a750_generic_clear_color(att, pl.render_width, pl.render_height, eff_samples)) {
+            color_uses_generic_clear[i] = true;
+            gen_color_clear = true;
+        } else if (IbWriter::kGen8 && att.pixel_format != NM_FMT_NONE && att.load_action == NM_LOAD_ACTION_CLEAR && pl.reserved <= 1u &&
+                   !sDisableSysmemClearClip &&
+                   gen8_fast_clear_area(att, color_ubwc[i], eff_samples, std::min(pl.render_width, att.width),
+                                        std::min(pl.render_height, att.height), &fast_area[i])) {
             color_uses_generic_clear[i] = true;
             gen_color_clear = true;
         }
@@ -1135,18 +1182,26 @@ NmEmitStatus emit_sysmem_render_pass_begin_mrt(IbWriter &writer, const NmRenderP
     const bool s_uses_generic_clear = will_s_clear && use_a750_generic_clear && ds_clear_rect_ok;
     const bool gen_ds_clear = z_uses_generic_clear || s_uses_generic_clear;
 
-    static const bool sDisableSysmemClearClip = []() {
-        const char *e = getenv("NATIVE_METAL_DISABLE_SYSMEM_CLEAR_CLIP");
-        return e && e[0] != '\0' && e[0] != '0';
-    }();
     bool emitted_clear = false;
     bool emitted_color_clear = false;
     for (uint32_t i = 0; i < pl.color_count; ++i) {
         const auto &att = pl.colors[i];
-        if (att.pixel_format == NM_FMT_NONE || att.load_action != NM_LOAD_ACTION_CLEAR ||
-            color_uses_generic_clear[i]) {
-            continue;
+        if (att.pixel_format == NM_FMT_NONE || att.load_action != NM_LOAD_ACTION_CLEAR) continue;
+        // Metal spec: MTLRenderPassDescriptor.renderTargetWidth/Height bounds the clear area.
+        // Clamping to pl.render_width/height prevents 2,600x over-clears when CoreAnimation
+        // targets a small sub-rect (e.g. 29x54 / 75x57 / 1157x79) of a pooled 2048x2048 RT!
+        const uint32_t clear_w = (!sDisableSysmemClearClip && pl.render_width != 0u && pl.render_width < att.width) ? pl.render_width : att.width;
+        const uint32_t clear_h = (!sDisableSysmemClearClip && pl.render_height != 0u && pl.render_height < att.height) ? pl.render_height : att.height;
+        ClearRect rects[2] = {{0u, 0u, clear_w, clear_h}};
+        uint32_t rect_count = 1u;
+        if (color_uses_generic_clear[i]) {
+            // What the resolve engine does not clear further down: right of its area, and below it.
+            rect_count = 0u;
+            const ClearRect &f = fast_area[i];
+            if (f.x1 != 0u && f.x1 < clear_w) rects[rect_count++] = {f.x1, 0u, clear_w, clear_h};
+            if (f.x1 != 0u && f.y1 < clear_h) rects[rect_count++] = {0u, f.y1, f.x1, clear_h};
         }
+        if (rect_count == 0u) continue;
         if (!emitted_clear) {
             NmEmitStatus pre_st = writer.emit_a740_sysmem_pre_color_clear_sync();
             if (pre_st != NM_EMIT_OK) return pre_st;
@@ -1224,22 +1279,17 @@ NmEmitStatus emit_sysmem_render_pass_begin_mrt(IbWriter &writer, const NmRenderP
         st = writer.emit_pkt4(REG_A6XX_RB_A2D_DEST_FLAG_BUFFER_BASE, dst_flag_regs, 3);
         if (st != NM_EMIT_OK) return st;
 
-        // Metal spec: MTLRenderPassDescriptor.renderTargetWidth/Height bounds the clear area.
-        // Clamping to pl.render_width/height prevents 2,600x over-clears when CoreAnimation
-        // targets a small sub-rect (e.g. 29x54 / 75x57 / 1157x79) of a pooled 2048x2048 RT!
-        const uint32_t clear_w = (!sDisableSysmemClearClip && pl.render_width != 0u && pl.render_width < att.width) ? pl.render_width : att.width;
-        const uint32_t clear_h = (!sDisableSysmemClearClip && pl.render_height != 0u && pl.render_height < att.height) ? pl.render_height : att.height;
-
-        const auto tl = GRAS_A2D_DEST_TL(NM_PM4_CHIP, .x = 0, .y = 0);
-        const auto br = GRAS_A2D_DEST_BR(NM_PM4_CHIP, .x = clear_w - 1, .y = clear_h - 1);
+        for (uint32_t r = 0; r < rect_count; ++r) {
+        const auto tl = GRAS_A2D_DEST_TL(NM_PM4_CHIP, .x = rects[r].x0, .y = rects[r].y0);
+        const auto br = GRAS_A2D_DEST_BR(NM_PM4_CHIP, .x = rects[r].x1 - 1, .y = rects[r].y1 - 1);
         const uint32_t rect[2] = {static_cast<uint32_t>(tl.value), static_cast<uint32_t>(br.value)};
         st = writer.emit_pkt4(tl.reg, rect, 2);
         if (st != NM_EMIT_OK) return st;
 
-        const auto sx0 = GRAS_A2D_SRC_XMIN(NM_PM4_CHIP, .gras_a2d_src_xmin = 0);
-        const auto sx1 = GRAS_A2D_SRC_XMAX(NM_PM4_CHIP, .gras_a2d_src_xmax = static_cast<int32_t>(clear_w - 1));
-        const auto sy0 = GRAS_A2D_SRC_YMIN(NM_PM4_CHIP, .gras_a2d_src_ymin = 0);
-        const auto sy1 = GRAS_A2D_SRC_YMAX(NM_PM4_CHIP, .gras_a2d_src_ymax = static_cast<int32_t>(clear_h - 1));
+        const auto sx0 = GRAS_A2D_SRC_XMIN(NM_PM4_CHIP, .gras_a2d_src_xmin = static_cast<int32_t>(rects[r].x0));
+        const auto sx1 = GRAS_A2D_SRC_XMAX(NM_PM4_CHIP, .gras_a2d_src_xmax = static_cast<int32_t>(rects[r].x1 - 1));
+        const auto sy0 = GRAS_A2D_SRC_YMIN(NM_PM4_CHIP, .gras_a2d_src_ymin = static_cast<int32_t>(rects[r].y0));
+        const auto sy1 = GRAS_A2D_SRC_YMAX(NM_PM4_CHIP, .gras_a2d_src_ymax = static_cast<int32_t>(rects[r].y1 - 1));
         const uint32_t src_win[4] = {
             static_cast<uint32_t>(sx0.value),
             static_cast<uint32_t>(sx1.value),
@@ -1249,8 +1299,8 @@ NmEmitStatus emit_sysmem_render_pass_begin_mrt(IbWriter &writer, const NmRenderP
         st = writer.emit_pkt4(sx0.reg, src_win, 4);
         if (st != NM_EMIT_OK) return st;
 
-        const auto sc_tl = GRAS_A2D_SCISSOR_TL(NM_PM4_CHIP, .x = 0, .y = 0);
-        const auto sc_br = GRAS_A2D_SCISSOR_BR(NM_PM4_CHIP, .x = clear_w - 1, .y = clear_h - 1);
+        const auto sc_tl = GRAS_A2D_SCISSOR_TL(NM_PM4_CHIP, .x = rects[r].x0, .y = rects[r].y0);
+        const auto sc_br = GRAS_A2D_SCISSOR_BR(NM_PM4_CHIP, .x = rects[r].x1 - 1, .y = rects[r].y1 - 1);
         const uint32_t scissor[2] = {static_cast<uint32_t>(sc_tl.value), static_cast<uint32_t>(sc_br.value)};
         st = writer.emit_pkt4(sc_tl.reg, scissor, 2);
         if (st != NM_EMIT_OK) return st;
@@ -1258,6 +1308,7 @@ NmEmitStatus emit_sysmem_render_pass_begin_mrt(IbWriter &writer, const NmRenderP
         const uint32_t blit_w = static_cast<uint32_t>(CP_BLIT_0(.op = BLIT_OP_SCALE).value);
         st = writer.emit_pkt7(CP_BLIT, &blit_w, 1);
         if (st != NM_EMIT_OK) return st;
+        }
     }
     bool emitted_ds_clear = false;
     const bool a2d_z_clear = will_z_clear && !z_uses_generic_clear;
@@ -1725,10 +1776,10 @@ NmEmitStatus emit_sysmem_render_pass_begin_mrt(IbWriter &writer, const NmRenderP
             const enum a3xx_color_swap eff_sw = (tile != TILE6_LINEAR) ? WZYX : sw;
             const uint64_t pixel_va = ubwc ? color_pixel_va[i] : att.va;
             const uint64_t flag_va = ubwc ? color_flag_va[i] : 0ULL;
-            const uint32_t clear_w =
-                (pl.render_width != 0u && pl.render_width < att.width) ? pl.render_width : att.width;
-            const uint32_t clear_h =
-                (pl.render_height != 0u && pl.render_height < att.height) ? pl.render_height : att.height;
+            const uint32_t clear_w = fast_area[i].x1 != 0u ? fast_area[i].x1
+                : (pl.render_width != 0u && pl.render_width < att.width) ? pl.render_width : att.width;
+            const uint32_t clear_h = fast_area[i].x1 != 0u ? fast_area[i].y1
+                : (pl.render_height != 0u && pl.render_height < att.height) ? pl.render_height : att.height;
 
             const auto rc1 = A6XX_RB_RESOLVE_CNTL_1(.x = 0, .y = 0);
             const auto rc2 = A6XX_RB_RESOLVE_CNTL_2(.x = clear_w - 1u, .y = clear_h - 1u);

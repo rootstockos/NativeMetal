@@ -54,11 +54,13 @@ struct Shot {
     uint32_t batch;
 };
 // The GPU's memory as far as the counting goes, the pixels counted so far, the draws, and the copies and clears of the 2D engine.
-struct Counting { std::map<uint64_t, uint32_t> memory; uint64_t pixels = 0, draws = 0, blits = 0; };
+struct Counting { std::map<uint64_t, uint32_t> memory; uint64_t pixels = 0, draws = 0, blits = 0; std::vector<std::map<uint32_t, uint32_t>> resolves; };
 static Counting sGpu;
 static const uint64_t kScratch = 0x7100000000ull;
 static uint64_t load64(uint64_t va) { return sGpu.memory[va] | (uint64_t)sGpu.memory[va + 4] << 32; }
 static void store64(uint64_t va, uint64_t v) { sGpu.memory[va] = (uint32_t)v; sGpu.memory[va + 4] = (uint32_t)(v >> 32); }
+// The registers of the resolve engine, which clears compressed targets: RB_RESOLVE_*, in Mesa's description for its own event only.
+static bool of_resolves(uint32_t reg) { return (reg >= 0x88d0 && reg <= 0x88e3) || reg == 0x88f0 || reg == 0x88f1; }
 static void run(uint32_t batch, const uint32_t *w, size_t count, Shot &now, std::vector<Shot> &out, int depth = 0) {
     for (size_t i = 0; i < count;) {
         const uint32_t type = w[i] >> 28;
@@ -95,6 +97,10 @@ static void run(uint32_t batch, const uint32_t *w, size_t count, Shot &now, std:
                 out.push_back(s);
                 sGpu.pixels += 1000003ull * ++sGpu.draws % 100000 * (sGpu.draws % 3 != 0);  // some draws nothing is seen of
             } else if (op == 0x2c) ++sGpu.blits;
+            else if (op == 0x46 && (p[0] & 0xff) == 30) {  // CCU_RESOLVE
+                sGpu.resolves.emplace_back();
+                for (const auto &x : now.regs) if (of_resolves(x.first)) sGpu.resolves.back().insert(x);
+            }
             else if (op == 0x3d) for (size_t k = 2; k < n; ++k) sGpu.memory[(p[0] | (uint64_t)p[1] << 32) + 4 * (k - 2)] = p[k];  // CP_MEM_WRITE
             else if (op == 0x46 && n >= 3 && (p[0] & 0x1000)) {  // CP_EVENT_WRITE7 with the sample count: the start, or the end, which adds the difference
                 const uint64_t at = p[1] | (uint64_t)p[2] << 32;
@@ -129,7 +135,7 @@ static std::vector<Shot> shots(uint32_t at) {
     nm_pm4_a740_result_free(&pm4);
     return out;
 }
-struct Seen { std::vector<Shot> shots; std::vector<size_t> parts; uint32_t first = 0; std::vector<uint32_t> counted; uint64_t blits = 0; };
+struct Seen { std::vector<Shot> shots; std::vector<size_t> parts; uint32_t first = 0; std::vector<uint32_t> counted; uint64_t blits = 0; std::vector<std::map<uint32_t, uint32_t>> resolves; };
 static Seen seen(uint32_t from) {
     Seen s;
     s.first = from;
@@ -143,6 +149,7 @@ static Seen seen(uint32_t from) {
     }
     for (uint64_t k = 0; k < counts.length; k += 4) s.counted.push_back(sGpu.memory[base + k]);
     s.blits = sGpu.blits;
+    s.resolves = sGpu.resolves;
     return s;
 }
 struct Pair { uint32_t i, j; };  // the two batches
@@ -167,13 +174,13 @@ static bool alike(const Pair &p, uint64_t x, uint64_t y, int depth) {
     }
     return false;
 }
-// Registers that a draw does not read: those of the 2D engine, which clears the targets, the one that only says what to load again (SP_UPDATE_CNTL),
+// Registers that a draw does not read: those of the 2D engine and of the resolve engine, which clear the targets (compare() looks at the latter), the one that only says what to load again (SP_UPDATE_CNTL),
 // the restart index without indices, how pixels are counted (RB_SAMPLE_COUNTER_CNTL, set where counting starts), with an indirect draw the two offsets that the command itself writes, and vertex buffers and formats if the pipeline has no
 // vertex attributes.
 static bool ignored(uint32_t reg, const Shot &s, bool attributes) {
     if (reg >= 0xa010 && reg < 0xa0f0) return !attributes;
     const uint32_t op = s.draw.back(), source = s.draw[0] >> 6 & 3;
-    if (reg >> 4 == 0x850 || (reg >= 0x8c00 && reg < 0x8c30) || reg == 0xa9bf || reg == 0xb2d2 || reg == 0xab1f || reg == 0x8891) return true;
+    if (of_resolves(reg) || reg >> 4 == 0x850 || (reg >= 0x8c00 && reg < 0x8c30) || reg == 0xa9bf || reg == 0xb2d2 || reg == 0xab1f || reg == 0x8891) return true;
     if (reg == 0x9b15) return source == 2;  // DI_SRC_SEL_AUTO_INDEX
     return (reg == 0xa00e || reg == 0xa00f) && op == 0x2a;
 }
@@ -266,6 +273,8 @@ static std::string compare(const Seen &a, const Seen &b) {
         if (!d.empty()) return "draw " + std::to_string(i) + " (part " + std::to_string(b.shots[i].batch - b.first) + "): " + d;
     }
     if (a.blits != b.blits) return std::to_string(a.blits) + " and " + std::to_string(b.blits) + " clears and copies";
+    if (a.resolves.size() != b.resolves.size()) return std::to_string(a.resolves.size()) + " and " + std::to_string(b.resolves.size()) + " clears by the resolve engine";
+    for (size_t k = 0; k < a.resolves.size(); ++k) if (a.resolves[k] != b.resolves[k]) return "clear " + std::to_string(k) + " by the resolve engine";
     for (size_t k = 0; k < a.counted.size(); ++k) if (a.counted[k] != b.counted[k]) return "counted at " + std::to_string(4 * k) + ": " + std::to_string(a.counted[k]) + " and " + std::to_string(b.counted[k]);
     return "";
 }
@@ -330,7 +339,7 @@ static void randomDraws(Enc e, int n, std::minstd_rand r, bool fetch = false, bo
 static void randomPasses(int rounds, unsigned seed) {
     printf("== random passes\n");
     std::minstd_rand r(seed);
-    size_t drawn = 0, parts = 0, bad = 0, uneven = 0, cutOf[3][2] = {};
+    size_t drawn = 0, parts = 0, bad = 0, uneven = 0, engine = 0, cutOf[3][2] = {};
     const bool several = nm_v2_host_test_texture_hw_sample_count(many) > 1, sums = [MTLRenderPassDescriptor instancesRespondToSelector:NSSelectorFromString(@"setVisibilityResultType:")];
     for (int round = 0; round < rounds; ++round) @autoreleasepool {
         const std::minstd_rand own(1 + r() % 1000000);
@@ -344,7 +353,7 @@ static void randomPasses(int rounds, unsigned seed) {
         twice(us, [&] { pass([&](Enc e) { randomDraws(e, n, own, fetch, counted); }, rp()); }, whole, after, rp);
         cutOf[kind][counted] += after.parts.size() > 1;
         const std::string d = compare(whole, after);
-        drawn += whole.shots.size(); parts += after.parts.size();
+        drawn += whole.shots.size(); parts += after.parts.size(); engine += whole.resolves.size();
         if (whole.parts.size() != 1 || !d.empty()) { if (++bad <= 3) printf("  round %d (targets %d, counted %d%s): %s; %s\n", round, kind, counted, adds ? " and added" : "", d.c_str(), sizes(after).c_str()); }
         const float all = whole.shots.size() * us;
         const size_t want = sMode != 1 || all <= 6000 ? 1 : std::min<size_t>(8, std::max<size_t>(2, (size_t)ceilf(all / 4950)));
@@ -353,6 +362,9 @@ static void randomPasses(int rounds, unsigned seed) {
     printf("  %zu draws, %zu parts\n", drawn, parts);
     check(std::to_string(rounds) + " random passes: the same state at every draw", !bad);
     check("as many parts as the time asks for", !uneven);
+    const char *fast = getenv("NATIVE_METAL_A810_FAST_CLEAR");
+    printf("  %zu clears by the resolve engine\n", engine);
+    check("compressed targets are cleared by the resolve engine unless switched off", !strcmp(fast ?: "1", "0") == !engine);
     printf("  cut: one texture %zu, counted %zu; two planes %zu, counted %zu; resolved %zu, counted %zu\n", cutOf[0][0], cutOf[0][1], cutOf[1][0], cutOf[1][1], cutOf[2][0], cutOf[2][1]);
     bool every = true;
     for (int k = 0; k < (several ? 2 : 3); ++k) for (size_t c : cutOf[k]) every = every && c;

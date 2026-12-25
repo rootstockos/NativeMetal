@@ -4420,6 +4420,20 @@ pub extern "C" fn nm_v2_resource_set_sample_count(
     })
 }
 
+/// The display unit decodes this compressed texture too, so it gets no fast clears. Views made afterwards inherit it.
+#[unsafe(no_mangle)]
+pub extern "C" fn nm_v2_resource_set_display_reads(dev: *mut NmV2Device, token_id: u64) -> i32 {
+    guard_ffi(|| {
+        if dev.is_null() || token_id == 0 {
+            return NM_V2_ERR_INVALID_ARG;
+        }
+        let d = unsafe { &*dev };
+        let Ok(mut g) = d.inner.lock() else { return NM_V2_ERR_FAULT };
+        d.drain_pending_heap_ops(&mut g);
+        if g.registry.set_display_reads(token_id) { NM_V2_OK } else { NM_V2_ERR_INVALID_ARG }
+    })
+}
+
 #[unsafe(no_mangle)]
 pub extern "C" fn nm_v2_resource_set_ubwc_explicit(
     dev: *mut NmV2Device,

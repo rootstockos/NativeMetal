@@ -77,6 +77,8 @@ enum NmVisibilityFlags {
     NM_VIS_SCANOUT_COMPATIBLE                 = 1u << 4,
     NM_VIS_EXTERNAL_SHARED                    = 1u << 5,
     NM_VIS_ALIASED_IN_HEAP                    = 1u << 6,
+    NM_VIS_NO_CPU_MAP                         = 1u << 7,
+    NM_VIS_DISPLAY_READS                      = 1u << 8,  /* compressed, and the display unit decodes it too */
 };
 
 enum NmPixelFormat {

@@ -5746,6 +5746,9 @@ impl CommandPlan {
                                 color_explicit_ubwc,
                             ));
                             let mut att_flags = 0u32;
+                            if rdesc.visibility.capability_flags & native_metal_schema::visibility_flags::DISPLAY_READS != 0 {
+                                att_flags |= native_metal_schema::attachment_flags::DISPLAY_READS;
+                            }
                             if wants_resolve {
                                 if samples <= 1 {
                                     note_reject_detail(format!("pass {}: color resolve with samples={}", pass_id, samples));

@@ -249,6 +249,7 @@ enum NmIbSegmentFlags {
 #define NM_ATT_FLAG_STENCIL_STORE_SHIFT  2u
 #define NM_ATT_FLAG_STENCIL_STORE_MASK   0x3u
 #define NM_ATT_FLAG_HAS_STENCIL_ACTIONS  (1u << 4)
+#define NM_ATT_FLAG_DISPLAY_READS        (1u << 0)   /* color targets only, which have no stencil bits: NM_VIS_DISPLAY_READS */
 #define NM_ATT_FLAG_HAS_RESOLVE_TARGET   (1u << 5)
 #define NM_ATT_FLAG_HAS_SEPARATE_STENCIL (1u << 6)
 #define NM_ATT_FLAG_HAS_UBWC_SLICE       (1u << 7)

@@ -14420,6 +14420,7 @@ static std::atomic<bool> gNmTwinLive{false};  // a twin exists; keeps the checks
 static NMV2Lock gNmTwinLock;                  // guards _valid and _seed of every twin, and the table of twins
 static struct {
     std::atomic<uint32_t> made, refusedShared, refusedUsage, linearReads, frames, outs, ins, shown, touched;
+    std::atomic<uint32_t> cleared;  // passes that clear a twin, since the start: pixel by pixel, never with a fast clear
     std::atomic<uint64_t> outPixels, inPixels;
 } gNmTwinStats;
 static inline NMV2ScanTwin *nm_v2_twin_of(__unsafe_unretained NMV2Texture *tex) {
@@ -30521,8 +30522,8 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
     if (now - at < 5000000000ULL || !sLoggedAt.compare_exchange_strong(at, now)) return;
     auto &st = gNmTwinStats;
     char row[128];
-    snprintf(row, sizeof row, "twin cb%u show%u out%u/%uMp in%u/%uMp lin%u made%u shr%u use%u cpu%u", st.frames.exchange(0u),
-             st.shown.exchange(0u),
+    snprintf(row, sizeof row, "twin cb%u show%u clr%u out%u/%uMp in%u/%uMp lin%u made%u shr%u use%u cpu%u", st.frames.exchange(0u),
+             st.shown.exchange(0u), st.cleared.load(),
              st.outs.exchange(0u), (unsigned)(st.outPixels.exchange(0u) / 1000000u), st.ins.exchange(0u),
              (unsigned)(st.inPixels.exchange(0u) / 1000000u), st.linearReads.exchange(0u), st.made.load(),
              st.refusedShared.load(), st.refusedUsage.load(), st.touched.load());
@@ -31837,6 +31838,7 @@ static void nm_v2_copy_promoted_linear_to_ubwc(NMV2CommandBuffer *cb,
         }
         if (NMV2ScanTwin *twin = nm_v2_twin_of(tex)) {
             const NSUInteger tw = twin->_comp->_desc.width, th = twin->_comp->_desc.height;
+            if (att.loadAction == MTLLoadActionClear) gNmTwinStats.cleared.fetch_add(1u, std::memory_order_relaxed);
             [self _twinPrepare:twin replacesAll:(att.loadAction == MTLLoadActionClear && (!explicitWidth || rtW >= tw) &&
                                                  (!explicitHeight || rtH >= th))];
             // Drawing is followed through color(0)'s scissor; a clear or another attachment counts as the whole picture.
@@ -42697,6 +42699,11 @@ static NMV2Texture *nm_v2_twin_texture(NMV2Texture *lin) {
                 nm_v2_twin_note(lin, "no twin, the private copy is not compressed");
                 return nil;
             }
+            // Before any view is made. Without the mark the display could get blocks it may not know: then no twin.
+            if (nm_v2_resource_set_display_reads(nm_v2_dev_ptr(comp->_device, comp->_backendBox), comp->_res.token_id) != NM_V2_OK) {
+                nm_v2_twin_note(lin, "no twin, the private copy has no mark");
+                return nil;
+            }
             twin = [[NMV2ScanTwin alloc] init];
             twin->_comp = comp;
             twin->_linear = lin;
@@ -52031,6 +52038,7 @@ extern "C" uint64_t nm_v2_host_test_cut_reason(const char *name) {  // and forge
 }
 extern "C" uint32_t nm_v2_host_test_drop_mode(void) { return nm_v2_drop_mode(); }
 extern "C" uint64_t nm_v2_host_test_watched(id<MTLDevice> device) { return nm_v2_watch_count(nm_v2_state(device)->_dev); }
+extern "C" uint32_t nm_v2_host_test_twin_clears(void) { return gNmTwinStats.cleared.load(); }
 extern "C" BOOL nm_v2_host_test_has_twin(id<MTLTexture> tex) { return nm_v2_twin_of(nm_v2_as_texture(tex)) != nil; }
 extern "C" BOOL nm_v2_host_test_waited(id<MTLCommandBuffer> cb) { return ((NMV2CommandBuffer *)cb)->_hasDirectCaptureWrite; }
 

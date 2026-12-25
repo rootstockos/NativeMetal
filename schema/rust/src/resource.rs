@@ -92,6 +92,8 @@ pub mod visibility_flags {
     pub const EXTERNAL_SHARED: u32 = 1 << 5;
     pub const ALIASED_IN_HEAP: u32 = 1 << 6;
     pub const NO_CPU_MAP: u32 = 1 << 7;
+    /// Compressed, and the display unit decodes it too. Views inherit it.
+    pub const DISPLAY_READS: u32 = 1 << 8;
 }
 
 #[repr(u16)]
