@@ -7,7 +7,7 @@ The test binary links:
   * the pm4-a740 sources,
   * NativeAdrenoMetalV2.mm compiled with `-DNM_V2_HOST_TEST=1 -DNM_V2_NO_AIR_COMPILER=1`,
   * objc/NativeAdrenoMetalV2/tests/nmv2_objc_runtime_test.mm, and in programs of their own nmv2_screen_surface_test.mm,
-    nmv2_atlas_test.mm, nmv2_xr10_test.mm, nmv2_video_test.mm, nmv2_cpu_writes_test.mm, nmv2_surface_wait_test.mm, nmv2_display_clear_test.mm, nmv2_depth_clear_test.mm, nmv2_level_rows_test.mm, nmv2_tile_read_test.mm, nmv2_direct_write_test.mm, nmv2_clear_last_test.mm, nmv2_cut_test.mm, nmv2_compile_log_test.mm, nmv2_exact_groups_test.mm, nmv2_drop_hidden_test.mm, nmv2_drawn_once_test.mm and nmv2_repeats_test.mm
+    nmv2_atlas_test.mm, nmv2_xr10_test.mm, nmv2_video_test.mm, nmv2_cpu_writes_test.mm, nmv2_own_clean_test.mm, nmv2_surface_wait_test.mm, nmv2_display_clear_test.mm, nmv2_depth_clear_test.mm, nmv2_level_rows_test.mm, nmv2_tile_read_test.mm, nmv2_direct_write_test.mm, nmv2_clear_last_test.mm, nmv2_cut_test.mm, nmv2_compile_log_test.mm, nmv2_exact_groups_test.mm, nmv2_drop_hidden_test.mm, nmv2_drawn_once_test.mm and nmv2_repeats_test.mm
     (these three also need this Mac's own GPU),
 against the host SDK's Metal.framework, so no Adreno hardware or kernel extension is needed.
 The first line names the commit and says "clean" or what is changed, the last one "SUITE PASSED" or "SUITE FAILED"; a program that dies does not keep the
@@ -190,7 +190,7 @@ def main() -> int:
 
         # Their own processes, and by their name the render server. How passes are drawn depends on the chip, so one is built for the A810.
         *objs, runtime_obj, screen_obj = compile_all("a740", ["nmv2_objc_runtime_test.mm", "nmv2_screen_surface_test.mm"], [])
-        *drop_objs, drop_obj, atlas_obj, xr10_obj, repeats_obj, cut_obj, video_obj, cpu_obj, log_obj, groups_obj, wait_obj, display_obj, depth_obj, once_obj, level_obj, tile_obj, direct_obj, last_obj = compile_all("a810", ["nmv2_drop_hidden_test.mm", "nmv2_atlas_test.mm", "nmv2_xr10_test.mm", "nmv2_repeats_test.mm", "nmv2_cut_test.mm", "nmv2_video_test.mm", "nmv2_cpu_writes_test.mm", "nmv2_compile_log_test.mm", "nmv2_exact_groups_test.mm", "nmv2_surface_wait_test.mm", "nmv2_display_clear_test.mm", "nmv2_depth_clear_test.mm", "nmv2_drawn_once_test.mm", "nmv2_level_rows_test.mm", "nmv2_tile_read_test.mm", "nmv2_direct_write_test.mm", "nmv2_clear_last_test.mm"], ["-DNM_PM4_CHIP=A8XX", "-DNM_DEFAULT_CHIP_ID=0x44010000u"])
+        *drop_objs, drop_obj, atlas_obj, xr10_obj, repeats_obj, cut_obj, video_obj, cpu_obj, log_obj, groups_obj, wait_obj, display_obj, depth_obj, once_obj, level_obj, tile_obj, direct_obj, last_obj, own_obj = compile_all("a810", ["nmv2_drop_hidden_test.mm", "nmv2_atlas_test.mm", "nmv2_xr10_test.mm", "nmv2_repeats_test.mm", "nmv2_cut_test.mm", "nmv2_video_test.mm", "nmv2_cpu_writes_test.mm", "nmv2_compile_log_test.mm", "nmv2_exact_groups_test.mm", "nmv2_surface_wait_test.mm", "nmv2_display_clear_test.mm", "nmv2_depth_clear_test.mm", "nmv2_drawn_once_test.mm", "nmv2_level_rows_test.mm", "nmv2_tile_read_test.mm", "nmv2_direct_write_test.mm", "nmv2_clear_last_test.mm", "nmv2_own_clean_test.mm"], ["-DNM_PM4_CHIP=A8XX", "-DNM_DEFAULT_CHIP_ID=0x44010000u"])
 
         words = td_path / "pm4_gen8_descriptors_test"
         build(clang + ["-DNM_PM4_CHIP=A8XX", str(pm4_dir / "tests" / (words.name + ".cpp")),
@@ -236,6 +236,7 @@ def main() -> int:
                                 ("nmv2_xr10_test", [xr10_obj, *drop_objs]),
                                 ("nmv2_video_test", [video_obj, *drop_objs]),
                                 ("nmv2_cpu_writes_test", [cpu_obj, *drop_objs]),
+                                ("nmv2_own_clean_test", [own_obj, *drop_objs]),
                                 ("nmv2_surface_wait_test", [wait_obj, *drop_objs]),
                                 ("nmv2_repeats_test", [repeats_obj, *drop_objs]),
                                 ("nmv2_cut_test", [cut_obj, *drop_objs]),
@@ -278,6 +279,9 @@ def main() -> int:
             if name == "nmv2_cpu_writes_test":
                 for mode in ("0", "2"):  # left alone, and only counted; without the variable they are written back
                     run(["env", f"NATIVE_METAL_CLEAN_CPU_WRITES={mode}", str(bin_path)])
+            if name == "nmv2_own_clean_test":  # without a variable an older kernel, which does not say what own memory is
+                for case in (["NM_MOCK_OWN_WC=1"], ["NM_MOCK_OWN_WC=cached"], ["NM_MOCK_OWN_WC=1", "NM_V2_OWN_CLEAN=1"]):
+                    run(["env", *case, str(bin_path)])
             if name == "once/backboardd":  # left alone at 0; on without the variable
                 for switch in ("NATIVE_METAL_DRAWN_ONCE=0", "NATIVE_METAL_DRAWN_ONCE=1"):
                     run(["env", switch, "NM_DISABLE_SDS=1", str(bin_path)])

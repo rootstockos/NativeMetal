@@ -12,7 +12,7 @@ use native_metal_schema::{
 };
 
 use crate::abi::{
-    access_flags, as_bytes, device_flags, manifest_flags, method, params_flags, status_page,
+    access_flags, as_bytes, cpu_map_flags, device_flags, manifest_flags, method, params_flags, status_page,
     NativeAdrenoAbiBoAlloc, NativeAdrenoAbiBoAllocReply, NativeAdrenoAbiBoCpuMap,
     NativeAdrenoAbiBoCpuMapReply, NativeAdrenoAbiBoCpuUnmap, NativeAdrenoAbiBoFree,
     NativeAdrenoAbiBoImport, NativeAdrenoAbiBoMap, NativeAdrenoAbiBoMapReply,
@@ -727,9 +727,14 @@ pub struct MockXnuTransport {
     pub last_manifest_flags: u32,
     pub last_manifest_accesses: Vec<(u64, u32, u32, u64)>,
     pub last_submitted_buffers: Vec<crate::abi::NativeAdrenoAbiSubmitBuffer>,
+    /// `BO_CPU_MAP` does not call the view write-combined.
+    pub own_view_cached: bool,
     pub status_page_box: Box<NativeAdrenoSharedStatus>,
     pub auto_retire_status_page: bool,
 }
+
+/// From the next submission on the status page says that a cacheable view of own memory was found.
+pub static MOCK_OWN_TAKEN_BACK: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 
 impl Default for MockXnuTransport {
     fn default() -> Self {
@@ -747,7 +752,15 @@ impl Default for MockXnuTransport {
             reserved: [0; 5],
         });
         Self {
-            params_flags: params_flags::HOST_IMPORT | params_flags::OWNED_COHERENT,
+            // NM_MOCK_OWN_WC, for tests: a kernel that says that own memory is write-combined.
+            params_flags: params_flags::HOST_IMPORT
+                | params_flags::OWNED_COHERENT
+                | if std::env::var_os("NM_MOCK_OWN_WC").is_some() {
+                    params_flags::OWN_WRITE_COMBINED | params_flags::STATUS_PAGE
+                } else {
+                    0
+                },
+            own_view_cached: std::env::var("NM_MOCK_OWN_WC").as_deref() == Ok("cached"),
             va_size_override: None,
             fail_method: None,
             scan_status: None,
@@ -810,6 +823,11 @@ impl MockXnuTransport {
         fault_epoch: u32,
         suspends: u32,
     ) {
+        let flags = if MOCK_OWN_TAKEN_BACK.load(core::sync::atomic::Ordering::Relaxed) {
+            flags | status_page::FLAG_OWN_VIEW_CACHED
+        } else {
+            flags
+        };
         let next_even = self.status_page_box.seq.wrapping_add(2);
         self.status_page_box.seq = next_even.wrapping_sub(1);
         self.status_page_box.flags = flags;
@@ -1046,7 +1064,11 @@ impl XnuAdrenoTransport for MockXnuTransport {
                 self.tokens.insert(tok, req.handle);
                 let rep = NativeAdrenoAbiBoCpuMapReply {
                     token: tok,
-                    reserved: 0,
+                    flags: if (self.params_flags & params_flags::OWN_WRITE_COMBINED) != 0 && !self.own_view_cached {
+                        cpu_map_flags::VIEW_WRITE_COMBINED
+                    } else {
+                        0
+                    },
                     bytes: bo.bytes as u64,
                 };
                 let b = as_bytes(&rep);

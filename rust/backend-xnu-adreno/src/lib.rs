@@ -11,7 +11,7 @@
 pub mod abi;
 pub mod transport;
 
-use core::sync::atomic::{fence, AtomicU32, Ordering};
+use core::sync::atomic::{fence, AtomicU32, AtomicU64, Ordering};
 use std::collections::{BTreeMap, VecDeque};
 use std::time::{Duration, Instant};
 
@@ -23,7 +23,7 @@ use native_metal_schema::{
 };
 
 use crate::abi::{
-    access_flags, as_bytes, as_bytes_mut, manifest_flags, map_flag, map_perm, method, params_flags,
+    access_flags, as_bytes, as_bytes_mut, cpu_map_flags, manifest_flags, map_flag, map_perm, method, params_flags,
     status_page, NativeAdrenoAbiBoAlloc, NativeAdrenoAbiBoAllocReply, NativeAdrenoAbiBoCpuMap,
     NativeAdrenoAbiBoCpuMapReply, NativeAdrenoAbiBoCpuUnmap, NativeAdrenoAbiBoFree,
     NativeAdrenoAbiBoImport, NativeAdrenoAbiBoMap, NativeAdrenoAbiBoMapReply,
@@ -186,6 +186,8 @@ struct XnuBo {
     cpu_ptr: Option<*mut u8>,
     cpu_token: Option<u32>,
     is_imported: bool,
+    /// The kernel allocated it write-combined and mapped `cpu_ptr` so: no CPU cache holds a line of it.
+    own_wc: bool,
     descriptor: NmResourceDescriptor,
 }
 
@@ -500,6 +502,23 @@ fn arm64_release_store_barrier() {
     }
 }
 
+/// Everything this CPU wrote is out of its write buffers before anything after this. One of these per hand-in stays where the
+/// cache cleaning of write-combined BOs (which ended in one) is left out; the kernel's submit runs another before the doorbell.
+#[inline]
+fn arm64_full_barrier() {
+    fence(Ordering::SeqCst);
+    #[cfg(target_arch = "aarch64")]
+    unsafe {
+        core::arch::asm!("dsb sy", options(nostack, preserves_flags));
+    }
+}
+
+/// `NM_V2_OWN_CLEAN=1`: own BOs are cleaned before every hand-in whatever the kernel says of them, as before.
+fn own_clean_forced() -> bool {
+    static FORCED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *FORCED.get_or_init(|| matches!(std::env::var("NM_V2_OWN_CLEAN").as_deref(), Ok(v) if !v.is_empty() && v != "0"))
+}
+
 /// Told of every range written back, in tests.
 #[cfg(debug_assertions)]
 pub static CLEAN_NOTE: std::sync::OnceLock<extern "C" fn(usize, usize)> = std::sync::OnceLock::new();
@@ -558,6 +577,13 @@ pub struct XnuAdrenoBackend<T: XnuAdrenoTransport> {
     pub ib_pool_misses: u64,
     pub cpu_clean_count: u64,
     pub cpu_clean_bytes: u64,
+    /// Own BOs are write-combined and seen so by every view the kernel made; `check_own_trust` ends it for good.
+    own_trusted: bool,
+    /// Every view of a command buffer BO came back write-combined.
+    ib_views_wc: bool,
+    /// Cleans left out for write-combined own BOs, and the bytes they would have walked.
+    own_clean_skips: AtomicU64,
+    own_clean_skipped_bytes: AtomicU64,
     pub cpu_invalidate_count: u64,
     pub status_page_poll_hits: u64,
     pub status_page_wait_hits: u64,
@@ -693,6 +719,7 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
         let (is_ws_process, pm4_ring_initial_bytes, max_pooled_ib_bytes) =
             (false, PM4_RING_BYTES, MAX_POOLED_IB_BYTES);
 
+        let own_trusted = !own_clean_forced() && Self::kernel_says_own_uncached(&params, status_page);
         Ok(Self {
             transport,
             params,
@@ -728,6 +755,10 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
             ib_pool_misses: 0,
             cpu_clean_count: 0,
             cpu_clean_bytes: 0,
+            own_trusted,
+            ib_views_wc: true,
+            own_clean_skips: AtomicU64::new(0),
+            own_clean_skipped_bytes: AtomicU64::new(0),
             cpu_invalidate_count: 0,
             status_page_poll_hits: 0,
             status_page_wait_hits: 0,
@@ -749,6 +780,64 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
 
     pub fn status_page_active(&self) -> bool {
         self.status_page.is_some() && self.status_epoch_valid
+    }
+
+    /// The kernel's word on own BOs, as of now: its parameter bit, and nothing against it in the status page. Without a status page it
+    /// could not take the bit back, so there is no trust without one.
+    fn kernel_says_own_uncached(params: &NativeAdrenoAbiParams, page: Option<SharedStatusPagePtr>) -> bool {
+        if (params.flags & params_flags::OWN_WRITE_COMBINED) == 0 {
+            return false;
+        }
+        let Some(page) = page else { return false };
+        // SAFETY: the read-only status page stays mapped while the backend holds its pointer. The bit is never cleared, so one
+        // load without the page's sequence count is enough.
+        let flags = unsafe { &*(&(*page.0).flags as *const u32 as *const AtomicU32) }.load(Ordering::Acquire);
+        (flags & status_page::FLAG_OWN_VIEW_CACHED) == 0
+    }
+
+    /// Asked before every hand-in. When the kernel has taken its word back, own BOs are cleaned from now on, and once all of them
+    /// here: what was written while they were trusted and is not written again would not be cleaned later.
+    pub fn check_own_trust(&mut self) {
+        if !self.own_trusted || Self::kernel_says_own_uncached(&self.params, self.status_page) {
+            return;
+        }
+        self.own_trusted = false;
+        let mut cleaned = 0usize;
+        for bo in self.bos.values().filter(|b| b.own_wc && !b.is_imported) {
+            if let Some(ptr) = bo.cpu_ptr {
+                clean_dcache_range_unlocked(ptr as usize, bo.size_bytes as usize);
+                cleaned += bo.size_bytes as usize;
+            }
+        }
+        self.record_cpu_clean(cleaned);
+    }
+
+    /// Whether the cleaning of this BO can be left out: own memory in a write-combined view, never an import.
+    #[inline]
+    fn no_clean_needed(&self, bo: &XnuBo) -> bool {
+        self.own_trusted && bo.own_wc && !bo.is_imported
+    }
+
+    /// `(calls, bytes)` of cleans left out for write-combined own BOs.
+    pub fn own_clean_skipped(&self) -> (u64, u64) {
+        (self.own_clean_skips.load(Ordering::Relaxed), self.own_clean_skipped_bytes.load(Ordering::Relaxed))
+    }
+
+    #[inline]
+    fn note_own_clean_skipped(&self, len: usize) {
+        self.own_clean_skips.fetch_add(1, Ordering::Relaxed);
+        self.own_clean_skipped_bytes.fetch_add(len as u64, Ordering::Relaxed);
+    }
+
+    /// The command words just written at `ptr` are where the GPU reads them after the submission.
+    fn publish_ib_words(&mut self, ptr: *const u8, len: usize) {
+        if self.own_trusted && self.ib_views_wc {
+            arm64_full_barrier();
+            self.note_own_clean_skipped(len);
+        } else {
+            clean_dcache_range_unlocked(ptr as usize, len);
+            self.cpu_clean_count += 1;
+        }
     }
 
     /// R16-1: Clean only the cache lines covering `[byte_offset, byte_offset + byte_len)`
@@ -778,6 +867,10 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
                 if byte_offset < bo.size_bytes && byte_len > 0 {
                     let avail = bo.size_bytes - byte_offset;
                     let clean_len = byte_len.min(avail) as usize;
+                    if self.no_clean_needed(bo) {
+                        self.note_own_clean_skipped(clean_len);
+                        return Ok(None);
+                    }
                     let clean_ptr = unsafe { ptr.add(byte_offset as usize) } as usize;
                     return Ok(Some((clean_ptr, clean_len)));
                 }
@@ -1341,6 +1434,7 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
                 return false;
             }
         };
+        self.ib_views_wc &= (cmap_rep.flags & cpu_map_flags::VIEW_WRITE_COMBINED) != 0;
         self.pm4_ring = Some(Pm4RingArena {
             handle,
             iova: map_rep.iova,
@@ -1645,8 +1739,8 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
                     core::ptr::write_bytes(ptr.add(flag_len), 0, total_len - flag_len);
                 }
             }
-            if !self.owned_is_coherent() {
-                arm64_clean_dcache_range(ptr, total_len);
+            if !self.owned_is_coherent() && !self.no_clean_needed(bo) {
+                clean_dcache_range_unlocked(ptr as usize, total_len);
                 self.cpu_clean_count += 1;
             }
         }
@@ -1717,8 +1811,8 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
                     flag_len,
                 );
             }
-            if !self.owned_is_coherent() {
-                arm64_clean_dcache_range(sub_ptr, flag_len);
+            if !self.owned_is_coherent() && !self.no_clean_needed(bo) {
+                clean_dcache_range_unlocked(sub_ptr as usize, flag_len);
                 self.cpu_clean_count += 1;
             }
         }
@@ -2098,6 +2192,7 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
                 cpu_ptr: if !mapped.cpu_ptr.is_null() { Some(mapped.cpu_ptr) } else { None },
                 cpu_token: if mapped.cpu_token != 0 { Some(mapped.cpu_token) } else { None },
                 is_imported: false,
+                own_wc: mapped.own_wc,
                 descriptor,
             },
         );
@@ -2336,6 +2431,7 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
                 cpu_ptr: Some(prep.host_addr as *mut u8),
                 cpu_token: None,
                 is_imported: true,
+                own_wc: false,
                 descriptor,
             },
         );
@@ -2942,6 +3038,7 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
         // G4-1: Proactively recycle GPU-completed IB BOs via the 0-trap shared status page
         // BEFORE popping from the IB pool so rapid async submits hit warm pool buckets!
         self.retire_completed_ibs_from_status_page();
+        self.check_own_trust();
 
         // Resolve deduplicated host-imported BO handles (+ page count & cpu_tag) once.
         // Entry tuple: (kernel_handle, page_count, is_write, cpu_tag).
@@ -3305,8 +3402,7 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
                 if coherent {
                     arm64_release_store_barrier();
                 } else {
-                    arm64_clean_dcache_range(unsafe { ring_ptr.add(slice_start) }, total_ring_bytes);
-                    self.cpu_clean_count += 1;
+                    self.publish_ib_words(unsafe { ring_ptr.add(slice_start) }, total_ring_bytes);
                 }
                 ring_commit = Some((slice_start, total_ring_bytes, new_tail));
             } else {
@@ -3466,6 +3562,7 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
                         "map_cpu_view returned mapping smaller than IB alloc_sz",
                     ));
                 }
+                self.ib_views_wc &= (cmap_rep.flags & cpu_map_flags::VIEW_WRITE_COMBINED) != 0;
                 (handle, cmap_rep.token, ptr, map_rep.iova, alloc_sz)
             };
             if (total_bytes as u64) > bo_sz {
@@ -3492,8 +3589,7 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
             }
             if !coherent {
                 // G2-2: Clean BOTH IB1 prefix AND all appended IB2 blocks!
-                arm64_clean_dcache_range(ptr, total_bytes);
-                self.cpu_clean_count += 1;
+                self.publish_ib_words(ptr, total_bytes);
             }
             sub.buffers[idx] = NativeAdrenoAbiSubmitBuffer {
                 handle,
@@ -3707,6 +3803,7 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
             self.validate_wait_fence(wf)?;
         }
         self.retire_completed_ibs_from_status_page();
+        self.check_own_trust();
 
         let use_manifest = self.manifest_submit_active();
         let manifest_flex_active = self.manifest_flex_active();
@@ -4057,8 +4154,7 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
                 if coherent {
                     arm64_release_store_barrier();
                 } else {
-                    arm64_clean_dcache_range(unsafe { ring_ptr.add(slice_start) }, total_ring_bytes);
-                    self.cpu_clean_count += 1;
+                    self.publish_ib_words(unsafe { ring_ptr.add(slice_start) }, total_ring_bytes);
                 }
                 ring_commit = Some((slice_start, total_ring_bytes, new_tail));
                 self.pm4_ring_submit_pinned = true;
@@ -4214,6 +4310,7 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
                                 "map_cpu_view returned mapping smaller than IB alloc_sz",
                             ));
                         }
+                        self.ib_views_wc &= (cmap_rep.flags & cpu_map_flags::VIEW_WRITE_COMBINED) != 0;
                         (handle, cmap_rep.token, ptr, map_rep.iova, alloc_sz)
                     };
                 if (total_bytes as u64) > bo_sz {
@@ -4239,8 +4336,7 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
                     }
                 }
                 if !coherent {
-                    arm64_clean_dcache_range(ptr, total_bytes);
-                    self.cpu_clean_count += 1;
+                    self.publish_ib_words(ptr, total_bytes);
                 }
                 sub.buffers[idx] = NativeAdrenoAbiSubmitBuffer {
                     handle,
@@ -4359,6 +4455,8 @@ pub struct PreparedOwnedBoAllocMapped {
     pub cpu_ptr: *mut u8,
     pub cpu_token: u32,
     pub mapped_iova: u64,
+    /// The view at `cpu_ptr` is write-combined (`cpu_map_flags::VIEW_WRITE_COMBINED`).
+    pub own_wc: bool,
 }
 
 unsafe impl Send for PreparedOwnedBoAllocMapped {}
@@ -4444,8 +4542,8 @@ pub fn execute_prepared_owned_alloc_tunnel_raw(
     }
     let handle = alloc_rep.handle;
 
-    let (cpu_token, cpu_ptr) = if prep.no_cpu_map {
-        (0u32, core::ptr::null_mut())
+    let (cpu_token, cpu_ptr, own_wc) = if prep.no_cpu_map {
+        (0u32, core::ptr::null_mut(), false)
     } else {
         let cmap_req = NativeAdrenoAbiBoCpuMap { handle };
         let mut cmap_rep = NativeAdrenoAbiBoCpuMapReply::default();
@@ -4494,7 +4592,7 @@ pub fn execute_prepared_owned_alloc_tunnel_raw(
                 );
             }
         }
-        (cpu_token, cpu_ptr)
+        (cpu_token, cpu_ptr, (cmap_rep.flags & cpu_map_flags::VIEW_WRITE_COMBINED) != 0)
     };
 
     let writeback = u32::from(prep.owned_is_coherent);
@@ -4532,6 +4630,7 @@ pub fn execute_prepared_owned_alloc_tunnel_raw(
             cpu_ptr,
             cpu_token,
             mapped_iova: map_rep.iova,
+            own_wc,
         }),
         failed_cleanup: None,
     }
@@ -5319,6 +5418,7 @@ impl<T: XnuAdrenoTransport> GpuBackendPrimitives for XnuAdrenoBackend<T> {
         let aligned_sz = ((req.size_bytes.max(1) + page_sz - 1) / page_sz) * page_sz;
 
         let mut import_ubwc_layout: Option<metal_plan::Ubwc4Layout> = None;
+        let mut own_wc = false;
         let (handle, cpu_ptr, cpu_token, is_imported, coherency, vis_flags) =
             if let Some(host_addr) = req.external_handle {
                 if req.layout == native_metal_schema::ImageLayout::Ubwc4 as u16 {
@@ -5518,6 +5618,7 @@ impl<T: XnuAdrenoTransport> GpuBackendPrimitives for XnuAdrenoBackend<T> {
                             }
                         }
                     }
+                    own_wc = (cmap_rep.flags & cpu_map_flags::VIEW_WRITE_COMBINED) != 0;
                     (Some(ptr), Some(cmap_rep.token))
                 };
                 static PRIVATE_NONCOH: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -5853,6 +5954,7 @@ impl<T: XnuAdrenoTransport> GpuBackendPrimitives for XnuAdrenoBackend<T> {
                 cpu_ptr,
                 cpu_token,
                 is_imported,
+                own_wc,
                 descriptor,
             },
         );
@@ -6583,6 +6685,71 @@ mod tests {
         backend_nc.free_bo(ro_nc.token).unwrap();
         assert_eq!(backend.transport().live_bo_count(), 0);
         assert_eq!(backend_nc.transport().live_bo_count(), 0);
+    }
+
+    #[test]
+    fn own_write_combined_memory_is_not_cleaned_while_the_kernel_vouches_for_it() {
+        const LEN: u64 = 1 << 20;
+        let own = ResourceAllocRequest {
+            kind: ResourceKind::Buffer as u16,
+            size_bytes: LEN,
+            align_bytes: 4096,
+            layout: ImageLayout::Linear as u16,
+            pixel_format: PixelFormat::None as u16,
+            width: LEN as u32,
+            height: 1,
+            stride_bytes: LEN as u32,
+            visibility: NmVisibilityContract {
+                coherency_mode: CoherencyMode::OwnedCoherent as u32,
+                cpu_access_mask: 3,
+                gpu_access_mask: 3,
+                capability_flags: 0,
+            },
+            external_handle: None,
+        };
+        let make = |flags: u32, view_cached: bool| {
+            let mut tr = MockXnuTransport::default();
+            tr.params_flags = params_flags::HOST_IMPORT | flags;
+            tr.own_view_cached = view_cached;
+            XnuAdrenoBackend::new(tr, 1).unwrap()
+        };
+        let vouched = params_flags::OWN_WRITE_COMBINED | params_flags::STATUS_PAGE;
+        // Who does not get the whole word cleans: an older kernel, one that could not take its word back, and one whose view of
+        // this buffer is another one.
+        for (flags, view_cached) in [(0, false), (params_flags::STATUS_PAGE, false), (params_flags::OWN_WRITE_COMBINED, false), (vouched, true)] {
+            let mut b = make(flags, view_cached);
+            let tok = b.allocate_or_import(&own).unwrap().token;
+            assert_eq!(b.prepare_gpu_visible_range(tok, 0, u64::MAX).unwrap().unwrap().1 as u64, LEN, "{flags:#x} {view_cached}");
+            b.submit_ibs(&[&[0x7000_0000u32; 16]], None, 0).unwrap();
+            assert_eq!((b.cpu_clean_count, b.own_clean_skipped().0), (1, 0), "{flags:#x} {view_cached}");
+        }
+
+        let mut b = make(vouched, false);
+        let (first, second) = (b.allocate_or_import(&own).unwrap().token, b.allocate_or_import(&own).unwrap().token);
+        assert_eq!(b.prepare_gpu_visible_range(first, 0, u64::MAX).unwrap(), None);
+        b.submit_ibs(&[&[0x7000_0000u32; 16]], None, 0).unwrap();
+        assert_eq!((b.cpu_clean_count, b.own_clean_skipped().0), (0, 2));
+        // The same memory as an import belongs to the app, whoever allocated it.
+        #[repr(align(4096))]
+        struct Page([u8; 8192]);
+        let mut page = Box::new(Page([0u8; 8192]));
+        let mut import = own;
+        import.size_bytes = 8192;
+        import.visibility.coherency_mode = CoherencyMode::HostImportExplicitMaint as u32;
+        import.external_handle = Some(page.0.as_mut_ptr() as u64);
+        let theirs = b.allocate_or_import(&import).unwrap().token;
+        assert_eq!(b.prepare_gpu_visible_range(theirs, 0, u64::MAX).unwrap().unwrap().1, 8192);
+        // Taken back while the client runs: everything of its own once, and from then on as ever, also if the flag were to go.
+        b.transport_mut().publish_mock_status_page(status_page::FLAG_IRQ_RETIRE | status_page::FLAG_OWN_VIEW_CACHED, 1, 1, [1, 0], 0, 0);
+        b.check_own_trust();
+        assert_eq!((b.cpu_clean_count, b.cpu_clean_bytes), (1, 2 * LEN));
+        b.transport_mut().publish_mock_status_page(status_page::FLAG_IRQ_RETIRE, 1, 1, [1, 0], 0, 0);
+        b.check_own_trust();
+        for tok in [first, second] {
+            assert_eq!(b.prepare_gpu_visible_range(tok, 0, u64::MAX).unwrap().unwrap().1 as u64, LEN);
+        }
+        b.submit_ibs(&[&[0x7000_0000u32; 16]], None, 0).unwrap();
+        assert_eq!((b.cpu_clean_count, b.own_clean_skipped().0), (2, 2));
     }
 
     #[test]

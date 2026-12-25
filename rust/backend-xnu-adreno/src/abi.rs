@@ -65,6 +65,9 @@ pub mod params_flags {
     /// and returns `Ok` iff kernel pmap verified every page is `owner_uncached` (WC/non-cacheable), else
     /// `kIOReturnUnsupported` (`0xe00002c7`) without mapping.
     pub const IMPORT_UNCACHED_PROBE: u32 = 256;
+    /// Every own BO is write-combined and so is its CPU view (`cpu_map_flags::VIEW_WRITE_COMBINED` says so for the single one).
+    /// The kernel can take it back while clients run: `status_page::FLAG_OWN_VIEW_CACHED`.
+    pub const OWN_WRITE_COMBINED: u32 = 512;
     /// 2-bit DPU UBWC 4.0 direct-scanout mode (0=unset/off, 1=apps, 2=all) advertised via
     /// `NativeAdreno` IOKit `QUERY` so sandboxed iOS clients do not rely on custom `hw.*` sysctls.
     pub const DPU_UBWC_MODE_SHIFT: u32 = 10;
@@ -95,6 +98,13 @@ pub mod status_page {
     pub const FLAG_IRQ_RETIRE: u32 = 1 << 0;
     pub const FLAG_POISONED: u32 = 1 << 1;
     pub const FLAG_PREEMPTION: u32 = 1 << 2;
+    /// A cacheable view of an own BO was found: own BOs are cleaned before every hand-in from now on. Never cleared.
+    pub const FLAG_OWN_VIEW_CACHED: u32 = 1 << 3;
+}
+
+/// `NativeAdrenoAbiBoCpuMapReply::flags`.
+pub mod cpu_map_flags {
+    pub const VIEW_WRITE_COMBINED: u32 = 1;
 }
 
 pub mod device_flags {
@@ -379,7 +389,8 @@ pub struct NativeAdrenoAbiBoCpuMap {
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct NativeAdrenoAbiBoCpuMapReply {
     pub token: u32,
-    pub reserved: u32,
+    /// `cpu_map_flags`; an older kernel answers 0.
+    pub flags: u32,
     pub bytes: u64,
 }
 

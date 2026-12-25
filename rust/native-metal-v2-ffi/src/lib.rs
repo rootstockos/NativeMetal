@@ -12984,6 +12984,8 @@ fn batch_commit_impl(
         };
         clock.lap(CommitStep::Queue);
         d.drain_pending_cpu_writes(&mut g);
+        // Whether own memory still needs no cleaning (the kernel can take that back at any time).
+        g.backend.check_own_trust();
         // The committing queue's priorities go to the kernel while this commit holds `submit_ioctl_lock`
         // (or `d.inner` for the whole submit when there is no unlocked submit path), so no other queue's
         // submission can come between them and the submission below.
@@ -14205,6 +14207,12 @@ fn batch_commit_impl(
 #[unsafe(no_mangle)]
 pub extern "C" fn nm_v2_host_test_set_clean_note(note: extern "C" fn(usize, usize)) {
     let _ = backend_xnu_adreno::CLEAN_NOTE.set(note);
+}
+
+#[cfg(feature = "host-mock")]
+#[unsafe(no_mangle)]
+pub extern "C" fn nm_v2_host_test_take_back_own_wc() {
+    backend_xnu_adreno::transport::MOCK_OWN_TAKEN_BACK.store(true, Ordering::Relaxed);
 }
 
 #[cfg(any(test, feature = "host-mock"))]
