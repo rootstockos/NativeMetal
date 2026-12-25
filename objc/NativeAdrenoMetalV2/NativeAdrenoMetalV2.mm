@@ -19215,6 +19215,26 @@ static void nm_v2_decode_pvrtc1_rgba8(const uint8_t *src, uint32_t width, uint32
                               offset:(NSUInteger)offset {
     return [self _newHeapBufferWithLength:length options:options explicitOffset:offset hasExplicitOffset:YES];
 }
+// Where the smaller levels of a new texture in rows lie, the same for a texture of its own, one in a heap and the size asked for beforehand.
+// With rows that all ways of halving agree on, see nm_a740_linear_mip_pitch0. NATIVE_METAL_LEVEL_ROWS=0: the shortest rows, as it was. Processes without
+// variables: NM_LEVEL_ROWS_DEFAULT decides there.
+#ifndef NM_LEVEL_ROWS_DEFAULT
+#define NM_LEVEL_ROWS_DEFAULT 1
+#endif
+static int32_t nm_v2_new_linear_mip_layout(uint32_t width, uint32_t height, uint16_t fmt, uint32_t mips, uint32_t slices, NmV2LinearMipLayout *out) {
+    static const bool longer = [] {
+        const char *e = getenv("NATIVE_METAL_LEVEL_ROWS");
+        return e && (e[0] == '0' || e[0] == '1') && !e[1] ? e[0] == '1' : NM_LEVEL_ROWS_DEFAULT != 0;
+    }();
+    const uint32_t pitch0 = longer ? nm_a740_linear_mip_pitch0(width, fmt, mips) : 0u;
+    if (pitch0 == 0u) return nm_v2_compute_linear_mip_layout(width, height, fmt, mips, slices, out);
+    NmA740LinearMipLayout l{};
+    if (nm_a740_compute_linear_mip_layout_ex(width, height, fmt, mips, slices, pitch0, &l) != NM_EMIT_OK) return NM_V2_ERR_UNSUPPORTED;
+    static_assert(sizeof l == sizeof *out && offsetof(NmA740LinearMipLayout, layer_size_bytes) == offsetof(NmV2LinearMipLayout, layer_size_bytes));
+    memcpy(out, &l, sizeof l);
+    return NM_V2_OK;
+}
+
 // Shared Mesa fd6_layout.c:291-324 linear 3D mip-pyramid layout helper used identically by
 // newTextureWithDescriptor:, heapTextureSizeAndAlignWithDescriptor:, and NMV2Heap.
 static inline BOOL nm_v2_compute_3d_linear_mip_layout(MTLTextureDescriptor *desc,
@@ -19853,8 +19873,8 @@ static inline uint16_t nm_v2_heap_depth_layout_for_desc(MTLTextureDescriptor *de
             align = 4096ULL;
         }
     } else if (sampleCount == 1 && !is3D && (mips > 1 || slices > 1)) {
-        if (nm_v2_compute_linear_mip_layout((uint32_t)desc.width, (uint32_t)desc.height, fmt,
-                                            (uint32_t)mips, (uint32_t)slices, &mipLayout) != NM_V2_OK) {
+        if (nm_v2_new_linear_mip_layout((uint32_t)desc.width, (uint32_t)desc.height, fmt,
+                                        (uint32_t)mips, (uint32_t)slices, &mipLayout) != NM_V2_OK) {
             return nil;
         }
         pitch = mipLayout.level_pitch[0];
@@ -45227,8 +45247,8 @@ static void nm_v2_log_nil_tex(const char *method, const char *reason,
             }
         }
         if (chosenLayout == NM_LAYOUT_LINEAR) {
-            mrc = nm_v2_compute_linear_mip_layout((uint32_t)desc.width, (uint32_t)desc.height, fmt,
-                                                  (uint32_t)mips, (uint32_t)layers, &mipLayout);
+            mrc = nm_v2_new_linear_mip_layout((uint32_t)desc.width, (uint32_t)desc.height, fmt,
+                                              (uint32_t)mips, (uint32_t)layers, &mipLayout);
         }
         if (mrc != NM_V2_OK) {
             nm_v2_log_nil_tex("newTextureWithDescriptor:", "mip_layout_err", desc, fmt, mrc);
@@ -47100,8 +47120,8 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
     }
     if (sampleCount == 1 && !is3D && (mips > 1 || slices > 1)) {
         NmV2LinearMipLayout ml{};
-        if (nm_v2_compute_linear_mip_layout((uint32_t)desc.width, (uint32_t)desc.height, fmt,
-                                            (uint32_t)mips, (uint32_t)slices, &ml) == NM_V2_OK) {
+        if (nm_v2_new_linear_mip_layout((uint32_t)desc.width, (uint32_t)desc.height, fmt,
+                                        (uint32_t)mips, (uint32_t)slices, &ml) == NM_V2_OK) {
             return MTLSizeAndAlign{ (NSUInteger)ml.total_bo_bytes, 4096u };
         }
         return MTLSizeAndAlign{ 0, 4096u };

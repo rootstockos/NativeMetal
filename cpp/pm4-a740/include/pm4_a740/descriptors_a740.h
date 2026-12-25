@@ -177,6 +177,14 @@ NmEmitStatus nm_a740_compute_linear_mip_layout_ex(uint32_t width0, uint32_t heig
                                                   uint32_t array_layers, uint32_t pitch0_override,
                                                   NmA740LinearMipLayout *out_layout);
 
+/* The pitch0_override that gives a new texture in rows smaller levels where the chip looks for them, or 0: the shortest will do. A descriptor names one
+ * pitch, and the chip halves it for the levels after the first. There are two ways to miss them. A view that starts at a later level names that level's pitch,
+ * already rounded up, and half of that can round to a step of 64 bytes more: 2064 wide RGBA8, 8256 bytes, has 64 in level 7, but a view from level 1
+ * on makes it 128. And A7XX halves bytes, as fdl_pitch does, but the A810 halves whole texels, a step less when the half is just above one (520x1030 RGBA8:
+ * 2112 bytes, level 5 has 66 or 64), and rounds up for block formats, a step more (8256 wide BC1: 16512 bytes, level 8 has 64 or 65, so all from level 9 on
+ * lie elsewhere). Measured with 8 formats in 9 sizes. So on gen8 the first row is made so long that all come to the same in every level. */
+uint32_t nm_a740_linear_mip_pitch0(uint32_t width0, uint16_t pixel_format, uint32_t mip_levels);
+
 /* Exact A740 TILE6_3 (TILE_ALL) mipmap + array-layer layout (Mesa fd6_layout.c / fdl_pitch). */
 NmEmitStatus nm_a740_compute_tiled63_mip_layout(uint32_t width0, uint32_t height0,
                                                 uint16_t pixel_format, uint32_t mip_levels,

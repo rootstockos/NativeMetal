@@ -878,6 +878,29 @@ NmEmitStatus nm_a740_compute_linear_mip_layout_ex(uint32_t width0, uint32_t heig
     return NM_EMIT_OK;
 }
 
+uint32_t nm_a740_linear_mip_pitch0(uint32_t width0, uint16_t pixel_format, uint32_t mip_levels) {
+    uint32_t bw = 1u, bh = 1u;
+    tex_format_block_dims(pixel_format, bw, bh);
+    const uint32_t cpp = tex_format_block_bytes(pixel_format);
+    if (!kDescGen8 || cpp == 0u || width0 == 0u || width0 > 16384u || mip_levels > NM_A740_MAX_MIP_LEVELS) return 0u;
+    const auto up = [](uint32_t bytes) { return (std::max(bytes, 1u) + 63u) & ~63u; };
+    const uint32_t shortest = up((width0 + bw - 1u) / bw * cpp);
+    const bool blocks = bw * bh > 1u;
+    const auto agree = [&](uint32_t pitch0) {
+        for (uint32_t first = 0u; first + 1u < mip_levels; ++first) {
+            const uint32_t pitch = up(pitch0 >> first);
+            for (uint32_t l = 1u; first + l < mip_levels; ++l) {
+                const uint32_t there = up(pitch0 >> (first + l));
+                if (up(pitch >> l) != there || up(((pitch / cpp + (blocks ? (1u << l) - 1u : 0u)) >> l) * cpp) != there) return false;
+            }
+        }
+        return true;
+    };
+    uint32_t pitch0 = shortest;
+    while (!agree(pitch0)) pitch0 += 64u;   // a power of two does, so at most twice as long; in fact at most a quarter more
+    return pitch0 == shortest ? 0u : pitch0;
+}
+
 NmEmitStatus nm_a740_compute_linear_mip_layout(uint32_t width0, uint32_t height0,
                                                uint16_t pixel_format, uint32_t mip_levels,
                                                uint32_t array_layers,
