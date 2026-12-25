@@ -11803,9 +11803,12 @@ fn batch_commit_impl(
         let disable_empty_batch_elide = *EMPTY_BATCH_ELIDE_DISABLED.get_or_init(|| {
             matches!(std::env::var("NATIVE_METAL_DISABLE_EMPTY_BATCH_ELIDE").as_deref(), Ok(v) if !v.is_empty() && v != "0")
         });
-        static BL_DEDUP_DISABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        let dedup_off = *BL_DEDUP_DISABLED.get_or_init(|| {
-            matches!(std::env::var("NM_DISABLE_BINDLESS_CONTENT_DEDUP").as_deref(), Ok(v) if !v.is_empty() && v != "0")
+        // The tables are read back for the comparison. Where own memory is write-combined every one of these reads goes to memory, and
+        // that costs more than the few packets it saves; where it is cached they are compared. NM_BINDLESS_CONTENT_DEDUP=1/0 decides.
+        static BL_DEDUP: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+        let dedup_asked = *BL_DEDUP.get_or_init(|| {
+            let set = |name: &str| std::env::var(name).ok().filter(|v| !v.is_empty()).map(|v| v != "0");
+            if set("NM_DISABLE_BINDLESS_CONTENT_DEDUP") == Some(true) { Some(false) } else { set("NM_BINDLESS_CONTENT_DEDUP") }
         });
         #[cfg(all(any(target_os = "macos", target_os = "ios"), not(test), not(feature = "host-mock")))]
         let empty_pre_status = if !disable_empty_batch_elide
@@ -11876,6 +11879,7 @@ fn batch_commit_impl(
                 return NM_V2_OK;
             }
             let as_gen = g.backend.address_space_generation();
+            let dedup_off = !dedup_asked.unwrap_or(g.backend.owned_is_coherent());
             let mut bl_cpu_ptrs: Vec<(u64, u32, usize, usize)> = Vec::new();
             let opt_prepared: Option<metal_plan::PreparedInProcessBatch> = if pin_in_phase1 {
                 let scratch = opt_scratch.as_deref_mut().expect("pin_in_phase1 scratch");
@@ -12618,7 +12622,7 @@ fn batch_commit_impl(
                     };
                     match prep_res {
                         Ok(p) => {
-                            if !dedup_off {
+                            if dedup_asked.unwrap_or(g.backend.owned_is_coherent()) {
                                 bl_cpu_ptrs.clear();
                                 let mut bl_toks: Vec<NmResourceToken> = Vec::new();
                                 p.collect_pinned_bindless_tokens(&mut bl_toks);
