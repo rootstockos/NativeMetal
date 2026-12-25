@@ -157,6 +157,7 @@ static inline void nm_v2_msg_send_void(id obj, SEL sel) { ((void (*)(id, SEL))ob
 
 #include "NativeMetalV2FFI.h"
 #include "NativeMetalXR10.h"
+#include "NMV2ClearLast.h"
 #include "NMV2Video.h"
 #include "NMV2Xr10.h"
 #include "NMV2ScreenRules.h"
@@ -1210,6 +1211,23 @@ static inline bool nm_v2_direct_write(void) {
         return e && (e[0] == '0' || e[0] == '1') && !e[1] ? e[0] == '1' : NM_DIRECT_WRITE_DEFAULT != 0;
     }();
     return sOn;
+}
+// NATIVE_METAL_CLEAR_LAST, 0 turns it off, Adreno 810: a target in rows takes as long to clear as to draw, and the wallpaper then covers nearly all of it. Where the depth
+// buffer tells which pixels were drawn, the color is not cleared at the start; one draw at the end gives the others their color. See _clearLastBefore:. The
+// wallpaper's process gets no variables; NM_CLEAR_LAST_DEFAULT decides there.
+#ifndef NM_CLEAR_LAST_DEFAULT
+#define NM_CLEAR_LAST_DEFAULT 1
+#endif
+static inline bool nm_v2_clear_last(void) {
+#if defined(NM_DEFAULT_CHIP_ID) && NM_DEFAULT_CHIP_ID == NM_ADRENO810_CHIP_ID
+    static const bool sOn = [] {
+        const char *e = getenv("NATIVE_METAL_CLEAR_LAST");
+        return e && (e[0] == '0' || e[0] == '1') && !e[1] ? e[0] == '1' : NM_CLEAR_LAST_DEFAULT != 0;
+    }();
+    return sOn;
+#else
+    return false;
+#endif
 }
 static inline NSUInteger nm_v2_effective_sample_count(NSUInteger requested, uint32_t chipId) {
     const NSUInteger s = requested ? requested : 1;
@@ -14476,12 +14494,17 @@ struct NMV2SingleSampleResolveCopy {
     uint32_t _base0Pass;    // its place in the batch, nm_v2_base0_on only
     uint32_t _cutBase, _cutNext, _cuts, _cutWaits;  // nm_v2_cut_part: the count of draws when the pass began, the next cut, how many there are, and the one that waits
     uint32_t _cutAt[kNMV2MaxCuts];
+    uint8_t _clearLast;       // NATIVE_METAL_CLEAR_LAST. 0: as asked for, 1: that is still possible, 2: the color was not cleared and has to be
+    BOOL _clearLastDrawn;     // there was a draw
+    BOOL _clearLastFar;       // the depth is cleared to 1 and not to 0
+    id<MTLRenderPipelineState> _clearLastPipeline;
 }
 @property(copy, nullable) NSString *label;
 - (BOOL)_flushPendingIndexedDraws;
 - (void)_flushViewportsAndScissors;
 - (void)_resetSubEncoderState;
 - (void)_cutPass;
+- (void)_clearLastBefore:(BOOL)direct;
 @end
 
 @interface NMV2DeferredRenderCommandEncoder : NMV2Object <MTLRenderCommandEncoder> {
@@ -26834,19 +26857,19 @@ extern "C" { id<MTLRenderPipelineState> nm_v2_host_test_video_draw[4] = {nil, ni
 extern "C" { uint32_t nm_v2_host_test_video_fail = 0u; }  // 1: no memory for a picture, 2: no shader can be recorded, 4: the draw cannot, 8: it is left out without an error
 extern "C" void nm_v2_host_test_video(uint32_t *pictures, uint64_t *bytes) { *pictures = gNmVideoStats.pictures.load(); *bytes = gNmVideoStats.bytes.load(); }
 #endif
-// Makes a pipeline once for a device. nil: it does not compile.
-static id nm_v2_video_once(id<MTLDevice> device, const void *key, id (^make)(id<MTLLibrary> library, NSError **error)) {
+// Makes a pipeline of the driver's own shaders once for a device. nil: it does not compile.
+template <size_t N> static id nm_v2_own_pipeline(id<MTLDevice> device, const void *key, const uint8_t (&shaders)[N], id (^make)(id<MTLLibrary> library, NSError **error)) {
     static NMV2Lock sLock;
     id made = nil;
     NMV2_LOCK_RAW(sLock) {
         made = objc_getAssociatedObject(device, key);
         if (!made) {
             NSError *error = nil;
-            dispatch_data_t data = dispatch_data_create(kNMV2Video, sizeof kNMV2Video, nil, DISPATCH_DATA_DESTRUCTOR_DEFAULT);
+            dispatch_data_t data = dispatch_data_create(shaders, N, nil, DISPATCH_DATA_DESTRUCTOR_DEFAULT);
             id<MTLLibrary> library = [device newLibraryWithData:data error:&error];
             made = library ? make(library, &error) : nil;
             if (!made) {
-                nm_v2_oslog_err("a shader for video pictures does not compile: %.200s", error.localizedDescription.UTF8String ?: "?");
+                nm_v2_oslog_err("a shader of the driver does not compile: %.200s", error.localizedDescription.UTF8String ?: "?");
                 made = [NSNull null];
             }
             objc_setAssociatedObject(device, key, made, OBJC_ASSOCIATION_RETAIN);
@@ -26860,7 +26883,7 @@ static id<MTLComputePipelineState> nm_v2_video_pipeline(id<MTLDevice> device, bo
     return nm_v2_host_test_video_pipeline[pairs];
 #endif
     static const char kKey[2] = {0, 0};
-    return nm_v2_video_once(device, &kKey[pairs], ^id(id<MTLLibrary> library, NSError **error) {
+    return nm_v2_own_pipeline(device, &kKey[pairs], kNMV2Video, ^id(id<MTLLibrary> library, NSError **error) {
         id<MTLFunction> f = [library newFunctionWithName:pairs ? @"video_pairs" : @"video_planes"];
         return f ? [device newComputePipelineStateWithFunction:f error:error] : nil;
     });
@@ -26874,13 +26897,59 @@ static id<MTLRenderPipelineState> nm_v2_video_draw(id<MTLDevice> device, bool pa
     return nm_v2_host_test_video_draw[which];
 #endif
     static const char kKey[4] = {0, 0, 0, 0};
-    return nm_v2_video_once(device, &kKey[which], ^id(id<MTLLibrary> library, NSError **error) {
+    return nm_v2_own_pipeline(device, &kKey[which], kNMV2Video, ^id(id<MTLLibrary> library, NSError **error) {
         MTLRenderPipelineDescriptor *d = [[MTLRenderPipelineDescriptor alloc] init];
         d.vertexFunction = [library newFunctionWithName:@"video_corners"];
         d.fragmentFunction = [library newFunctionWithName:pairs ? @"video_pairs_drawn" : @"video_planes_drawn"];
         d.colorAttachments[0].pixelFormat = format;
         return d.vertexFunction && d.fragmentFunction ? [device newRenderPipelineStateWithDescriptor:d error:error] : nil;
     });
+}
+// See nm_v2_clear_last. The draw that gives a target of this format black, or nothing, where the depth is still what it was cleared to.
+#if NM_V2_HOST_TEST
+extern "C" { id<MTLRenderPipelineState> nm_v2_host_test_clear_last[2] = {nil, nil}; }  // nothing, black
+#endif
+static id<MTLDepthStencilState> nm_v2_clear_last_test(id<MTLDevice> device) {
+    static const char kKey = 0;
+    static NMV2Lock sLock;
+    id<MTLDepthStencilState> made = nil;
+    NMV2_LOCK_RAW(sLock) {
+        if (!(made = objc_getAssociatedObject(device, &kKey))) {
+            MTLDepthStencilDescriptor *d = [[MTLDepthStencilDescriptor alloc] init];
+            d.depthCompareFunction = MTLCompareFunctionEqual;
+            d.frontFaceStencil = d.backFaceStencil = nil;
+            made = [device newDepthStencilStateWithDescriptor:d];
+            objc_setAssociatedObject(device, &kKey, made, OBJC_ASSOCIATION_RETAIN);
+        }
+    }
+    return made;
+}
+// nil: not made yet, which does not happen on this thread.
+static id<MTLRenderPipelineState> nm_v2_clear_last_draw(id<MTLDevice> device, bool black, MTLPixelFormat format) {
+    static const MTLPixelFormat kFormats[4] = {MTLPixelFormatBGRA8Unorm, MTLPixelFormatBGRA8Unorm_sRGB, MTLPixelFormatRGBA8Unorm, MTLPixelFormatRGBA8Unorm_sRGB};
+    const uint32_t which = (uint32_t)(std::find(kFormats, kFormats + 4, format) - kFormats);
+    if (which == 4u || !device) return nil;
+#if NM_V2_HOST_TEST
+    return nm_v2_host_test_clear_last[black];
+#endif
+    static const char kKeys[8] = {};
+    static std::atomic<uint8_t> sState[8];  // 0: not asked for, 1: in the making, 2: known
+    const uint32_t n = which * 2u + black;
+    id<MTLRenderPipelineState> (^make)(void) = ^id<MTLRenderPipelineState>(void) {
+        return nm_v2_own_pipeline(device, &kKeys[n], kNMV2ClearLast, ^id(id<MTLLibrary> library, NSError **error) {
+            MTLRenderPipelineDescriptor *d = [[MTLRenderPipelineDescriptor alloc] init];
+            d.vertexFunction = [library newFunctionWithName:@"last_corners"];
+            d.fragmentFunction = [library newFunctionWithName:black ? @"last_black" : @"last_nothing"];
+            d.colorAttachments[0].pixelFormat = format;
+            d.depthAttachmentPixelFormat = MTLPixelFormatDepth16Unorm;
+            return d.vertexFunction && d.fragmentFunction ? [device newRenderPipelineStateWithDescriptor:d error:error] : nil;
+        });
+    };
+    if (sState[n].load(std::memory_order_acquire) == 2u) return make();
+    uint8_t was = 0u;
+    if (sState[n].compare_exchange_strong(was, 1u, std::memory_order_acq_rel))
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{ (void)make(); sState[n].store(2u, std::memory_order_release); });
+    return nil;
 }
 // A picture for one command buffer, which keeps the lease until the GPU is done. Then the picture waits for the next one of its size, at most three do,
 // and none once the last video texture of the process is gone.
@@ -33429,6 +33498,20 @@ static void nm_v2_copy_promoted_linear_to_ubwc(NMV2CommandBuffer *cb,
     enc->_fbDirtyFullRt = NO;
     enc->_fbDirtyMask = 0u;
     enc->_ended = NO;
+    enc->_clearLast = 0u;
+    if (nm_v2_clear_last() && !_ownPass && rp.color_count == 1u && colorTextures[0] && depth0Tex && !stencil0Tex && !visBuf && !enc->_ownsSlots && !enc->_twin &&
+        !enc->_passOpenGLModeEnabled && !resolveMask && !ssResolveCount && rp.sample_count == 1u && renderArrayLen <= 1u &&
+        (uint64_t)rp.render_width * rp.render_height >= 1000000ULL) {
+        const NmV2RenderAttachmentDesc &c = rp.colors[0], &z = rp.depth_stencil;
+        const uint32_t one = nm_v2_f32_bits(1.0), *to = c.clear_value;
+        if (c.load_action == NM_LOAD_ACTION_CLEAR && c.store_action == NM_STORE_ACTION_STORE && colorTextures[0]->_layout == NM_LAYOUT_LINEAR &&
+            !(to[0] | to[1] | to[2]) && (!to[3] || to[3] == one) && z.load_action == NM_LOAD_ACTION_CLEAR &&
+            depth0Tex->_nmPixelFormat == NM_FMT_DEPTH16_UNORM && (!z.clear_value[0] || z.clear_value[0] == one)) {
+            enc->_clearLastPipeline = nm_v2_clear_last_draw(_device, to[3] != 0u, colorTextures[0]->_desc.pixelFormat);
+            enc->_clearLastFar = z.clear_value[0] != 0u;
+            enc->_clearLast = enc->_clearLastPipeline ? 1u : 0u;
+        }
+    }
     enc->_cuts = enc->_cutNext = enc->_cutWaits = 0u;
     if (nm_v2_cut_part() != kNMV2CutOff && !_ownPass) {
         NMV2DeviceState *cutSt = nm_v2_cb_device_state(self);
@@ -41201,10 +41284,15 @@ extern "C" void nm_v2_host_test_refuse_draws(int count) { gNMV2TestRefuse = coun
     if (!st || !st->_dev || (_pendingIndexedDrawCount > 0u && ![self _flushPendingIndexedDraws])) return;
     if (_drop) [self _dropKeep];
     _cmdBuf->_onceBelow.on = false;
+    if (_clearLast == 1u) _clearLast = _clearLastDrawn && nm_v2_batch_skip_color_clear(_cmdBuf->_batch) == NM_V2_OK ? 2u : 0u;  // now or never
     if (nm_v2_batch_cut_pass(st->_dev, _cmdBuf->_batch) != NM_V2_OK) {
         _cuts = 0u;
         return;
     }
+    [self _setAllAgain];
+}
+// The next draw takes nothing from the ones before.
+- (void)_setAllAgain {
     _pipelineStateDirty = _viewportScissorDirty = _blendColorDirty = _depthBiasDirty = _depthStencilDirty = _vertexBuffersDirty = YES;
     _vsBindlessDirty = _fsBindlessDirty = YES;
     _hasEmittedVsBindless = _hasEmittedFsBindless = _tier2HeapsBound = NO;
@@ -41217,6 +41305,76 @@ extern "C" void nm_v2_host_test_refuse_draws(int count) { gNMV2TestRefuse = coun
         memset(_slots->useMemo, 0, sizeof(_slots->useMemo));
         _slots->useMemoEpoch = 1u;
     }
+}
+
+// NATIVE_METAL_CLEAR_LAST. The color need not be cleared at the start if at the end the depth tells every pixel that was never drawn. It does if each draw
+// writes both or neither and, with its strict test, never writes the value the depth was cleared to. The depth is Depth16Unorm, so that holds only on a GPU that
+// compares the value it stores and not a finer one; nm-gpubench clear_last looks at that. A pixel that a stencil test ends gets neither. So every draw has to be
+// opaque with all four channels, must not end pixels in the shader or write their depth there, and must not read the target. Before the first one that is not
+// like this the others get their color; if nothing was left out yet, the clear just stays.
+- (BOOL)_clearLastMay {
+    __unsafe_unretained NMV2RenderPipelineState *p = _pipeline;
+    __unsafe_unretained NMV2DepthStencilState *z = _depthStencil;
+    if (!p || !z || !_slots || !_viewportTransformEnabled || p->_openGLModeEnabled) return NO;
+    if (!z->_depthTestEnable || !z->_depthWriteEnable || z->_depthCompareFunc != (_clearLastFar ? NM_COMPARE_LESS : NM_COMPARE_GREATER)) return NO;
+    const uint32_t flags = p->_fragmentFunction ? p->_fragmentFunction->_reflFlags : 0u;
+    return p->_plainCoverage && !p->_fsFbFetchMask && p->_fsColorWriteMask == 1u && p->_descTemplate.color_write_mask == 0xfu && !p->_descTemplate.blend_enable &&
+           p->_descTemplate.sample_count <= 1u &&
+           !(flags & (NM_AIR_REFL_USES_DISCARD | NM_AIR_REFL_HAS_KILL | NM_AIR_REFL_WRITES_SMASK | NM_AIR_REFL_WRITES_DEPTH | NM_AIR_REFL_DUAL_SRC_BLEND)) &&
+           nm_v2_drop_kind(p) != kNMV2DropStop && ![self _dropReadsTarget:p];
+}
+- (void)_clearLastBefore:(BOOL)direct {
+    if (direct && [self _clearLastMay]) {
+        _clearLastDrawn = YES;
+        return;
+    }
+    const BOOL owed = _clearLast == 2u;
+    _clearLast = 0u;
+    if (!owed) return;
+    __unsafe_unretained NMV2RenderPipelineState *pipeline = _pipeline;  // the command buffer keeps both
+    __unsafe_unretained NMV2DepthStencilState *test = _depthStencil;
+    const MTLViewport view = _slots->viewports[0];
+    const MTLScissorRect clip = _slots->scissors[0];
+    const uint32_t views = _viewportCount, clips = _scissorCount, cull = _cullMode, fill = _fillMode, clamp = _depthClipClamp, cuts = _cuts;
+    const float bias[3] = {_depthBias, _depthSlopeScale, _depthBiasClamp};
+    const BOOL transform = _viewportTransformEnabled;
+    _cuts = 0u;
+    [self _clearLastDraw];
+    _cuts = cuts;
+    _pipeline = pipeline;
+    _depthStencil = test;
+    _slots->viewports[0] = view;
+    _slots->scissors[0] = clip;
+    _viewportCount = views; _scissorCount = clips; _cullMode = cull; _fillMode = fill; _depthClipClamp = clamp;
+    _depthBias = bias[0]; _depthSlopeScale = bias[1]; _depthBiasClamp = bias[2];
+    _viewportTransformEnabled = transform;
+    [self _setAllAgain];
+}
+// YES: it was recorded.
+- (BOOL)_clearLastDraw {
+    const uint32_t draws = _cmdBuf->_diagDrawCount;
+    const double depth = _clearLastFar ? 1.0 : 0.0;
+    _viewportTransformEnabled = YES;
+    [self setRenderPipelineState:_clearLastPipeline];
+    [self setDepthStencilState:nm_v2_clear_last_test(_cmdBuf->_device)];
+    [self setViewport:(MTLViewport){0.0, 0.0, (double)_renderWidth, (double)_renderHeight, depth, depth}];
+    [self setScissorRect:(MTLScissorRect){0, 0, _renderWidth, _renderHeight}];
+    [self setCullMode:MTLCullModeNone];
+    [self setTriangleFillMode:MTLTriangleFillModeFill];
+    [self setDepthBias:0.0f slopeScale:0.0f clamp:0.0f];
+    [self setDepthClipMode:MTLDepthClipModeClip];
+    [self drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+    return _cmdBuf->_diagDrawCount != draws;
+}
+// The program has drawn everything.
+- (void)_clearLastEnd {
+    const uint32_t was = _clearLast;
+    _clearLast = 0u;
+    _cuts = 0u;
+    if (was == 2u || (was == 1u && _clearLastDrawn)) {
+        if ([self _clearLastDraw] && was == 1u) (void)nm_v2_batch_skip_color_clear(_cmdBuf->_batch);
+    }
+    _clearLastPipeline = nil;
 }
 
 - (BOOL)_flushDrawState {
@@ -41629,6 +41787,7 @@ enum NMV2DrawAgain : uint32_t { kNMV2DrawAlways, kNMV2DrawSkip, kNMV2DrawStencil
          instanceCount:(NSUInteger)instanceCount
           baseInstance:(NSUInteger)baseInstance {
     if (vertexCount == 0 || instanceCount == 0) return;
+    if (__builtin_expect(_clearLast != 0u, 0)) [self _clearLastBefore:YES];
     if (__builtin_expect(_cuts != 0u, 0)) [self _cutPass];
     uint32_t pt = NM_PRIM_TRIANGLE_LIST;
     if (!nm_v2_map_prim_type(primitiveType, &pt)) {
@@ -41689,6 +41848,7 @@ enum NMV2DrawAgain : uint32_t { kNMV2DrawAlways, kNMV2DrawSkip, kNMV2DrawStencil
                    baseVertex:(NSInteger)baseVertex
                  baseInstance:(NSUInteger)baseInstance {
     if (indexCount == 0 || instanceCount == 0 || _ended || !_slots) return;
+    if (__builtin_expect(_clearLast != 0u, 0)) [self _clearLastBefore:YES];
     if (__builtin_expect(_cuts != 0u, 0)) [self _cutPass];
     __unsafe_unretained NMV2Buffer *ib = nm_v2_as_buffer(indexBuffer);
     if (!ib) {
@@ -41923,6 +42083,7 @@ regularIndexed:
 - (void)drawPrimitives:(MTLPrimitiveType)primitiveType
         indirectBuffer:(id<MTLBuffer>)indirectBuffer
   indirectBufferOffset:(NSUInteger)indirectBufferOffset {
+    if (__builtin_expect(_clearLast != 0u, 0)) [self _clearLastBefore:NO];
     if (__builtin_expect(_cuts != 0u, 0)) [self _cutPass];
     if (![self _flushDrawState]) return;
     __unsafe_unretained NMV2Buffer *ind = nm_v2_as_buffer(indirectBuffer);
@@ -41966,6 +42127,7 @@ regularIndexed:
             indexBufferOffset:(NSUInteger)indexBufferOffset
                indirectBuffer:(id<MTLBuffer>)indirectBuffer
          indirectBufferOffset:(NSUInteger)indirectBufferOffset {
+    if (__builtin_expect(_clearLast != 0u, 0)) [self _clearLastBefore:NO];
     if (__builtin_expect(_cuts != 0u, 0)) [self _cutPass];
     if (![self _flushDrawState]) return;
     __unsafe_unretained NMV2Buffer *ib = nm_v2_as_buffer(indexBuffer);
@@ -42276,6 +42438,7 @@ regularIndexed:
 - (void)endEncoding {
     if (_ended) return;
     NM_CPUPROF_SCOPE(kNmProfEndEnc);
+    if (__builtin_expect(_clearLast != 0u, 0)) [self _clearLastEnd];
     _ended = YES;
     if (nm_v2_base0_on() && _cmdBuf) {
         std::lock_guard<std::mutex> hold(gNMV2Base0Lock);

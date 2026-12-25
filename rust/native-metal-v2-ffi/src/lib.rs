@@ -6959,6 +6959,18 @@ pub extern "C" fn nm_v2_batch_set_color_store_action(
     })
 }
 
+/// The one color target of the open pass is not cleared at the start. On an error nothing has changed.
+#[unsafe(no_mangle)]
+pub extern "C" fn nm_v2_batch_skip_color_clear(batch: *mut NmV2CommandBatch) -> i32 {
+    guard_ffi(|| {
+        if batch.is_null() {
+            return NM_V2_ERR_INVALID_ARG;
+        }
+        let Ok(mut p) = unsafe { &*batch }.plan.lock() else { return NM_V2_ERR_FAULT };
+        p.skip_color_clear().map_or(NM_V2_ERR_PLAN, |()| NM_V2_OK)
+    })
+}
+
 #[unsafe(no_mangle)]
 pub extern "C" fn nm_v2_batch_set_depth_store_action(
     batch: *mut NmV2CommandBatch,

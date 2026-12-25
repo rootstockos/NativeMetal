@@ -1688,6 +1688,15 @@ impl CommandPlan {
         Ok(())
     }
 
+    /// The one color target of the open pass is not cleared after all: whoever records gives every pixel its color.
+    pub fn skip_color_clear(&mut self) -> Result<(), PlanError> {
+        match self.active_pass_desc_mut()?.color_attachments.as_mut_slice() {
+            [a] if a.texture.id != 0 && a.load_action == LoadAction::Clear => a.load_action = LoadAction::DontCare,
+            _ => return Err(EmitStatus::InvalidArgument.into()),
+        }
+        Ok(())
+    }
+
     /// Deferred `MTLRenderCommandEncoder::setDepthStoreAction:` before `endEncoding`.
     pub fn set_depth_store_action(&mut self, store_action: StoreAction) -> Result<(), PlanError> {
         if matches!(
@@ -13524,6 +13533,33 @@ mod occlusion_query_tests {
             (format!("{:?}", &one.ops[first..]), format!("{:?}{:?}", one.arenas.pass_descs[0], two.arenas.pass_descs), watches)
         };
         assert_eq!(record(true), record(false));
+    }
+
+    #[test]
+    fn a_color_that_is_not_cleared_after_all() {
+        let mut reg = ResourceRegistry::new(1, MemoryLimits::default());
+        let [color, depth] = cut_test_targets(&mut reg);
+        let mut one = CommandPlan::new(80, BackendKind::XnuAdreno, 0, 0);
+        assert!(one.skip_color_clear().is_err()); // no pass is open
+        let mut desc = cut_test_pass(color, depth);
+        desc.color_attachments[0].load_action = LoadAction::Clear;
+        let z = desc.depth_stencil_attachment.as_ref().unwrap().load_action;
+        one.begin_render_pass_with_desc(desc.clone(), true).unwrap();
+        one.skip_color_clear().unwrap();
+        assert!(one.skip_color_clear().is_err());
+        one.end_render_pass().unwrap();
+        assert!(one.skip_color_clear().is_err());
+        let d = &one.arenas.pass_descs[0];
+        assert!(d.color_attachments[0].load_action == LoadAction::DontCare && d.depth_stencil_attachment.as_ref().unwrap().load_action == z);
+        desc.color_attachments[0].load_action = LoadAction::Load;
+        one.begin_render_pass_with_desc(desc.clone(), true).unwrap();
+        assert!(one.skip_color_clear().is_err());
+        one.end_render_pass().unwrap();
+        desc.color_attachments[0].load_action = LoadAction::Clear;
+        let twice = desc.color_attachments[0].clone();
+        desc.color_attachments.push(twice);
+        one.begin_render_pass_with_desc(desc, true).unwrap();
+        assert!(one.skip_color_clear().is_err() && one.arenas.pass_descs[2].color_attachments[0].load_action == LoadAction::Clear);
     }
 
     #[test]
