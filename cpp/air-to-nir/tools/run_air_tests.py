@@ -309,6 +309,11 @@ def main():
         subprocess.check_call(mesa_cxxflags + [os.path.join(AIR_DIR, "tests", "test_exact_groups.cpp")] + raw_guard_objs + mesa_libs + ["-o", groups_bin])
         subprocess.check_call([groups_bin])
 
+        # 6c. One draw for a picture over itself (includes ir3_pipeline.cpp as well)
+        once_bin = os.path.join(tmp, "test_drawn_once")
+        subprocess.check_call(mesa_cxxflags + [os.path.join(AIR_DIR, "tests", "test_drawn_once.cpp")] + raw_guard_objs + mesa_libs + ["-o", once_bin])
+        subprocess.check_call([once_bin])
+
         # 7. Targeted Pass B1+B2 (v6) synthetic AIR IR unit tests (ASan/UBSan + nir_validate + live IR3)
         v6_unit_bin = os.path.join(tmp, "test_air_v6_unit")
         subprocess.check_call(mesa_cxxflags + [os.path.join(AIR_DIR, "tests", "test_air_v6_unit.cpp")] + cache_objs + mesa_libs + ["-o", v6_unit_bin])

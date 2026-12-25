@@ -2,6 +2,7 @@
 #include "air_to_nir_internal.hpp"
 #ifdef NM_AIR_HAS_MESA
 #include "exact_groups.hpp"
+#include "drawn_once.hpp"
 #endif
 #include "air_to_nir/mtlb_parser.hpp"
 
@@ -11492,6 +11493,14 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
         fold_bool_float_sum_and_loop_log2_ratio(nir);
         opt_txf_floor_half_and_guarded_inc_select(nir);
     }
+    DrawnOnce once;
+    if (opts.drawn_once && !lower_drawn_once(nir, res.meta.input_name_by_slot, res.meta.inline_samplers, once)) {
+        if (pre_lsr_unroll_nir) ralloc_free(pre_lsr_unroll_nir);
+        ralloc_free(nir);
+        res.status = NM_AIR_ERR_UNSUPPORTED_STAGE;
+        res.error_detail = "not a shader that draws a picture over itself";
+        return res;
+    }
     // v302: Loop-Invariant Code Motion (nir_opt_licm) AFTER ir3_finalize_nir (so fdiv -> fmul+frcp
     // is already split, exposing loop-invariant frcp(ray_dir) in raymarch loops!) and BEFORE
     // ir3_nir_opt_preamble (so uniform hoisted values also move into the shader preamble!).
@@ -12938,6 +12947,11 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
     refl.local_size[0] = v->local_size[0] ? v->local_size[0] : res.meta.local_size[0];
     refl.local_size[1] = v->local_size[1] ? v->local_size[1] : res.meta.local_size[1];
     refl.local_size[2] = v->local_size[2] ? v->local_size[2] : res.meta.local_size[2];
+    if (opts.drawn_once) {
+        refl.local_size[0] = static_cast<uint32_t>(once.color);
+        refl.local_size[1] = static_cast<uint32_t>(once.color >> 32);
+        refl.local_size[2] = 0u;
+    }
 
     refl.total_in = v->total_in;
     refl.sysval_in = v->sysval_in;
@@ -12950,6 +12964,7 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
     const bool has_kill = v->has_kill || res.meta.uses_discard;
     if (v->info.max_half_reg >= 0 || nir_uses_fp16) refl.flags |= NM_AIR_REFL_USES_FP16;
     if (res.meta.uses_bindless)    refl.flags |= NM_AIR_REFL_USES_BINDLESS;
+    if (once.opaque)               refl.flags |= NM_AIR_REFL_ONCE_OPAQUE;
     if (res.meta.uses_tier2_heaps) refl.flags |= NM_AIR_REFL_USES_TIER2_HEAPS;
     if (v->info.double_threadsize) refl.flags |= NM_AIR_REFL_DOUBLE_THREADSIZE;
     if (v->writes_pos)             refl.flags |= NM_AIR_REFL_WRITES_POSITION;

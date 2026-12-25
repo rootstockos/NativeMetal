@@ -34,7 +34,7 @@ constexpr uint32_t kSemanticCompileFlagsMask =
     NM_AIR_FLAG_ALLOW_FP16 | NM_AIR_FLAG_BINDLESS | NM_AIR_FLAG_FS_DESC_SET_1 |
     NM_AIR_FLAG_RASTER_SAMPLES_2 | NM_AIR_FLAG_RASTER_SAMPLES_4 |
     NM_AIR_FLAG_SINGLE_SAMPLE | NM_AIR_FLAG_TIER2_ARGBUF |
-    NM_AIR_FLAG_BINNING_PASS | NM_AIR_FLAG_EXACT_GROUPS;
+    NM_AIR_FLAG_BINNING_PASS | NM_AIR_FLAG_EXACT_GROUPS | NM_AIR_FLAG_DRAWN_ONCE;
 
 std::atomic<uint64_t> g_tmp_seq{1};
 
@@ -575,6 +575,7 @@ NmAirStatus nm_air_cache_compute_key(uint32_t chip_id,
     const char *raw_guard = std::getenv("NATIVE_METAL_RAW_GUARD");   // guard_null_raw_access
     put_u8(buf, raw_guard && raw_guard[0] == '0' ? 0u : 1u);
     put_u32(buf, req->flags & kSemanticCompileFlagsMask);
+    if ((req->flags & NM_AIR_FLAG_DRAWN_ONCE) != 0) put_u32(buf, 2u);  // which drawn_once.hpp made it; a new one costs only these shaders
     for (int i = 0; i < 3; ++i) put_u32(buf, req->local_size_override[i]);
     put_u32(buf, req->global_addr_buffer_mask);
     if (req->ubo_spec_count > NM_AIR_MAX_UBO_DIV_SPECS) {

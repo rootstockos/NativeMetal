@@ -63,6 +63,8 @@ enum NmAirCompileFlags {
     NM_AIR_FLAG_TIER2_ARGBUF     = 1u << 9, /* Lower air.indirect_buffer pointers as Tier-2 64-bit GlobalAddr / desc_set 2&3 */
     NM_AIR_FLAG_BINNING_PASS     = 1u << 10, /* Compile position-only VSC binning VS variant (ir3 v->binning) */
     NM_AIR_FLAG_EXACT_GROUPS     = 1u << 11, /* Compute: for a dispatchThreads whose last groups are only partly full; base_group holds the grid */
+    NM_AIR_FLAG_DRAWN_ONCE       = 1u << 12, /* Fragment: one draw instead of a picture drawn opaque and then blended over itself (src/drawn_once.hpp). Fails if
+                                              * the shader is not of that kind. The reflection's local_size[0] and [1] then hold the number of its color. */
 };
 
 enum NmAirReflectionFlags {
@@ -98,6 +100,7 @@ enum NmAirReflectionFlags {
     NM_AIR_REFL_CS_WG_MAX_512      = 1u << 29, /* compiled for workgroups of at most 512 threads (it spilled at 1024) */
     NM_AIR_REFL_CS_WG_MAX_256      = 1u << 30, /* compiled for workgroups of at most 256 threads */
     NM_AIR_REFL_USES_TIER2_HEAPS   = 1u << 31, /* Reads the device's texture/sampler heaps (desc_set 2/3): both must be bound */
+    NM_AIR_REFL_ONCE_OPAQUE        = 1u << 30, /* With NM_AIR_FLAG_DRAWN_ONCE only: the shader it was made of puts out alpha 1 */
 };
 
 typedef enum NmAirBindingKind {

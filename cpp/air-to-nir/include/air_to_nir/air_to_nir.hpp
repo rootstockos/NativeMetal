@@ -51,6 +51,7 @@ struct LoweringOptions {
     bool tier2_argbuf = false;
     bool binning_pass = false;
     bool exact_groups = false;  // src/exact_groups.hpp
+    bool drawn_once = false;    // src/drawn_once.hpp
     bool capture_nir = false;
     bool capture_disasm = false;
     uint32_t raster_sample_count = 1u;

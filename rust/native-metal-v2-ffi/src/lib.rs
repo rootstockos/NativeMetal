@@ -5611,11 +5611,7 @@ pub extern "C" fn nm_v2_batch_op_count(batch: *const NmV2CommandBatch) -> u32 {
 /// The number and the pass of a draw say in their upper bits which part of a cut command buffer it is in.
 const DRAW_PART_SHIFT: u32 = 26;
 
-/// Names the draw recorded last: `*pass` is its render pass, and the number goes to `nm_v2_batch_remove_draws`. -1: there is none.
-/// # Safety
-/// `batch` and `pass` are valid.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn nm_v2_batch_mark_draw(batch: *mut NmV2CommandBatch, pass: *mut u32) -> i32 {
+fn name_last_draw(batch: *mut NmV2CommandBatch, pass: *mut u32, name: impl FnOnce(&mut CommandPlan) -> Option<(u32, u32)>) -> i32 {
     if batch.is_null() || pass.is_null() {
         return -1;
     }
@@ -5627,13 +5623,51 @@ pub unsafe extern "C" fn nm_v2_batch_mark_draw(batch: *mut NmV2CommandBatch, pas
         return -1;
     };
     let part = c.parts.len() as u32;
-    match p.mark_last_draw() {
+    match name(&mut p) {
         Some((number, pass_id)) if (number | pass_id) >> DRAW_PART_SHIFT == 0 && part < 1 << (31 - DRAW_PART_SHIFT) => {
             unsafe { *pass = pass_id | part << DRAW_PART_SHIFT };
             (number | part << DRAW_PART_SHIFT) as i32
         }
         _ => -1,
     }
+}
+
+/// Names the draw recorded last: `*pass` is its render pass, and the number goes to `nm_v2_batch_remove_draws`. -1: there is none.
+/// # Safety
+/// `batch` and `pass` are valid.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nm_v2_batch_mark_draw(batch: *mut NmV2CommandBatch, pass: *mut u32) -> i32 {
+    name_last_draw(batch, pass, CommandPlan::mark_last_draw)
+}
+
+/// The same for a draw recorded since `nm_v2_batch_op_count` was `since`, and it waits: it is drawn only if `nm_v2_batch_show_held_draw`
+/// says so. For a batch that was not cut.
+/// # Safety
+/// `batch` and `pass` are valid.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nm_v2_batch_hold_draw(batch: *mut NmV2CommandBatch, since: u32, pass: *mut u32) -> i32 {
+    name_last_draw(batch, pass, |p| p.hold_last_draw(since as usize))
+}
+
+/// Draws the one that waits, and `instead` no more. Everything keeps its number. On an error nothing changes.
+#[unsafe(no_mangle)]
+pub extern "C" fn nm_v2_batch_show_held_draw(batch: *mut NmV2CommandBatch, held: u32, instead: u32) -> i32 {
+    guard_ffi(|| {
+        if batch.is_null() {
+            return NM_V2_ERR_INVALID_ARG;
+        }
+        let b = unsafe { &*batch };
+        let (Ok(c), Ok(mut p)) = (b.cut.lock(), b.plan.lock()) else {
+            return NM_V2_ERR_FAULT;
+        };
+        // Only in the part that is still open: nothing is cut in the render server, the only one that asks.
+        let part = c.parts.len() as u32;
+        let own = (1 << DRAW_PART_SHIFT) - 1;
+        if held >> DRAW_PART_SHIFT != part || instead >> DRAW_PART_SHIFT != part || !p.show_held_draw(held & own, instead & own) {
+            return NM_V2_ERR_PLAN;
+        }
+        NM_V2_OK
+    })
 }
 
 /// Takes the draws with these numbers out of the batch and forgets all numbers. All of them or, on an error, none.

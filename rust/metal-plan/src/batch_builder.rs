@@ -452,6 +452,8 @@ enum PlannedOp {
     },
     /// A draw that was taken out, see `remove_marked_draws`.
     RemovedDraw,
+    /// Nothing, neither here nor for the GPU: a draw in waiting, its place in `held_draws`, see `hold_last_draw`.
+    HeldDraw { draw: u32 },
     DrawPrimitives {
         prim_type: PrimitiveType,
         vertex_start: u32,
@@ -652,6 +654,7 @@ pub struct CommandPlan {
     ubo_patch_entries: Vec<(u32, usize)>,
     /// Where the draws named by `mark_last_draw` are in `ops`.
     marked_draws: Vec<usize>,
+    held_draws: Vec<PlannedOp>,
     /// Between `begin_aside` and `end_aside`: the open pass, its descriptor, and where `ops` ended.
     aside: Option<(u32, Option<u32>, usize)>,
     /// The passes whose GPU time is to be measured, in their order.
@@ -756,6 +759,7 @@ impl CommandPlan {
             oq_scratch: None,
             ubo_patch_entries: Vec::new(),
             marked_draws: Vec::new(),
+            held_draws: Vec::new(),
             aside: None,
             watches: Vec::new(),
             max_ib_dwords: 16384,
@@ -793,6 +797,7 @@ impl CommandPlan {
             oq_scratch: None,
             ubo_patch_entries: Vec::new(),
             marked_draws: Vec::new(),
+            held_draws: Vec::new(),
             aside: None,
             watches: Vec::new(),
             max_ib_dwords: 16384,
@@ -851,6 +856,7 @@ impl CommandPlan {
         self.counted_before = None;
         self.oq_scratch = None;
         self.ubo_patch_entries.clear();
+        self.held_draws.clear();
         self.marked_draws.clear();
         self.aside = None;
         self.watches.clear();
@@ -1214,6 +1220,7 @@ impl CommandPlan {
                 | PlannedOp::SetShaderUbo { .. }
                 | PlannedOp::SetFsPrefetch { .. }
                 | PlannedOp::RemovedDraw
+                | PlannedOp::HeldDraw { .. }
                 | PlannedOp::DrawPrimitives { .. }
                 | PlannedOp::DrawIndexedPrimitives { .. }
                 | PlannedOp::DrawPrimitivesIndirect { .. }
@@ -2577,6 +2584,37 @@ impl CommandPlan {
             self.ops[at] = PlannedOp::RemovedDraw;
         }
         Some(gone.len())
+    }
+
+    /// Makes the draw recorded last, at `since` or later in `ops`, wait: as long as nobody calls `show_held_draw`, it is as if it had not
+    /// been recorded, for the GPU and for whoever counts draws. The state set for it stays. Its number, as from `mark_last_draw`. None: no
+    /// draw was recorded since, so there is none that would have to wait.
+    pub fn hold_last_draw(&mut self, since: usize) -> Option<(u32, u32)> {
+        let at = since + self.ops.get(since..)?.iter().rposition(is_draw_op)?;
+        self.marked_draws.push(at);
+        let named = (self.marked_draws.len() as u32 - 1, self.active_pass_id);
+        self.held_draws.push(self.ops[at]);
+        self.ops[at] = PlannedOp::HeldDraw { draw: self.held_draws.len() as u32 - 1 };
+        Some(named)
+    }
+
+    /// Draws the held one, and `instead` no more. Both keep their numbers. Changes nothing and returns false if a number is wrong.
+    pub fn show_held_draw(&mut self, held: u32, instead: u32) -> bool {
+        let (Some(&to), Some(&from)) = (self.marked_draws.get(held as usize), self.marked_draws.get(instead as usize)) else {
+            return false;
+        };
+        let (Some(&PlannedOp::HeldDraw { draw }), Some(old)) = (self.ops.get(to), self.ops.get(from)) else {
+            return false;
+        };
+        let Some(&new) = self.held_draws.get(draw as usize) else {
+            return false;
+        };
+        if self.committed || !is_draw_op(old) {
+            return false;
+        }
+        self.ops[to] = new;
+        self.ops[from] = PlannedOp::HeldDraw { draw: u32::MAX };
+        true
     }
 
     /// The draws of the pass begun last, with those that were taken out.
@@ -7641,6 +7679,7 @@ impl CommandPlan {
                         inline_args: [u64::from(pf.count), 0, 0, 0, 0],
                     });
                 }
+                PlannedOp::HeldDraw { .. } => {}
                 PlannedOp::RemovedDraw => {
                     commands.push(NmCommandRecord {
                         opcode: CommandOpcode::Nop as u16,
@@ -11208,6 +11247,7 @@ fn estimate_fused_gmem_ib_budget(
                 body_words = body_words.saturating_add(16);
                 reset_prefetch = true;
             }
+            PlannedOp::HeldDraw { .. } => {}
             // As much as the draw that was here.
             PlannedOp::RemovedDraw => {
                 body_words = body_words.saturating_add(32);
@@ -13691,6 +13731,51 @@ mod occlusion_query_tests {
             assert!(matches!(now, PlannedOp::RemovedDraw) || format!("{now:?}") == format!("{was:?}"));
         }
         assert_eq!(plan.remove_marked_draws(&[0]), None); // the numbers are forgotten
+    }
+
+    #[test]
+    fn a_held_draw_is_nothing_until_it_is_shown() {
+        let mut reg = ResourceRegistry::new(1, MemoryLimits::default());
+        let buf = reg_buf(&mut reg, 10, 4096);
+        // What the GPU is given: draws 0 to 3, of which `held` waits before draw 2.
+        let make = |held: bool, show: bool, plain: &[u32]| {
+            let mut plan = CommandPlan::new(77, BackendKind::XnuAdreno, 0, 0);
+            assert_eq!(plan.hold_last_draw(0), None);
+            plan.begin_render_pass(false).unwrap();
+            assert_eq!(plan.hold_last_draw(0), None);
+            let (mut wait, mut old) = (0, 0);
+            for &n in plain {
+                if held && n == 2 {
+                    let since = plan.ops.len();
+                    assert_eq!(plan.hold_last_draw(since), None); // not the one before
+                    plan.draw_primitives(PrimitiveType::TriangleList, 7, 3, 1, 0).unwrap();
+                    wait = plan.hold_last_draw(since).unwrap().0;
+                    assert_eq!(plan.hold_last_draw(since), None);
+                    assert_eq!(plan.mark_last_draw(), None); // it is no draw now
+                }
+                plan.draw_primitives(PrimitiveType::TriangleList, n, 3, 1, 0).unwrap();
+                if n == 2 {
+                    old = plan.mark_last_draw().unwrap().0;
+                }
+            }
+            assert_eq!(plan.draws_since_begin() as usize, plain.len());
+            plan.blit_copy_buffer_before_active_pass(buf, 0, buf, 64, 16);
+            plan.prepend_blit_copy_buffer(buf, 0, buf, 128, 16);
+            plan.end_render_pass().unwrap();
+            if show {
+                assert!(!plan.show_held_draw(old, wait) && !plan.show_held_draw(wait, 9) && !plan.show_held_draw(9, old));
+                assert!(plan.show_held_draw(wait, old));
+                assert!(!plan.show_held_draw(wait, old)); // once
+            }
+            assert_eq!(plan.ops.iter().filter(|o| is_draw_op(o)).count(), plain.len());
+            assert_eq!(plan.remove_marked_draws(&[old]).is_some(), !show); // what is not drawn cannot be removed
+            plan.ops.iter().filter(|o| !matches!(o, PlannedOp::HeldDraw { .. })).map(|o| format!("{o:?}")).collect::<Vec<String>>()
+        };
+        assert_eq!(make(true, false, &[0, 1, 2, 3]), make(false, false, &[0, 1, 2, 3]));
+        let shown = make(true, true, &[0, 1, 2, 3]);
+        assert_eq!(shown.iter().filter(|o| o.contains("DrawPrimitives")).count(), 4);
+        assert!(shown.iter().any(|o| o.contains("vertex_start: 7")) && !shown.iter().any(|o| o.contains("vertex_start: 2,")));
+        assert!(!shown.iter().any(|o| o.contains("RemovedDraw")));
     }
 
     #[test]

@@ -4194,10 +4194,18 @@ enum NMV2DropCount : uint32_t {
     kNMV2DropForeign,  // memory that is not the buffer's own
     kNMV2DropCopies,   // the CPU still has to copy something
     kNMV2DropEarly,    // command buffers in which nothing is looked up: others may still write before them
+    kNMV2DropOnce,       // NATIVE_METAL_DRAWN_ONCE: pictures drawn once instead of twice
+    kNMV2DropOnceKpx,
+    kNMV2DropOnceAsked,  // blended pictures directly over the same one
+    kNMV2DropOnceBound,  // of these: something else is bound to the two, or nobody knows
+    kNMV2DropOnceShader, // the pixel shaders are not known to make the same color
+    kNMV2DropOnceLate,   // the pipeline was not made yet
+    kNMV2DropOncePlace,  // at the commit: other corners, not one rectangle, or unknown
     kNMV2DropCounts
 };
 static const char *const kNMV2DropNames[kNMV2DropCounts] = {"fills", "removed", "kpx", "pictures", "picturekpx", "unread", "written", "asked", "aged", "stops", "flips", "loose", "ns",
-                                                             "finished", "open", "shared", "foreign", "copies", "early"};
+                                                             "finished", "open", "shared", "foreign", "copies", "early", "once", "oncekpx", "onceasked", "oncebound", "onceshader",
+                                                             "oncelate", "onceplace"};
 static uint32_t nm_v2_drop_mode(void) {
     static const uint32_t sMode = []() -> uint32_t {
         if (!nm_v2_is_compositor_name(getprogname())) return 0u;
@@ -4217,6 +4225,28 @@ static uint32_t nm_v2_drop_exact(void) {
         return !nm_v2_drop_mode() ? 0u : e && (e[0] == '0' || e[0] == '1') && !e[1] ? (uint32_t)(e[0] - '0') : 2u;
     }();
     return sExact;
+}
+// NATIVE_METAL_DRAWN_ONCE, 0 turns it off, with DROP_HIDDEN 3 or 4 and DROP_EXACT 2: a picture that is drawn opaque and directly after that blended over itself, as
+// QuartzCore does with the wallpaper, is drawn once, by a pipeline whose shader works out what the two leave (drawn_once.hpp of the compiler). While
+// the pass is encoded it is recorded besides the second draw and waits; the commit looks at the corners and lets either the two or the one be drawn.
+// Everything stays as it is unless all of this is known:
+// - the two follow each other in one pass of the kind that DROP_HIDDEN looks at, and both are of the kinds that it knows: one of QuartzCore's vertex
+//   shaders, no discard, no memory written, no visibility counted, neither reads the target; which is BGRA8 or RGBA8 without the sRGB curve;
+// - the first does not blend, the second blends with ONE and ONE_MINUS_SRC_ALPHA, both write all channels;
+// - the compiler gives both pixel shaders the same number for their color before the alpha, and says of the first that its alpha is always 1;
+// - each reads one texture, the same one, of 8 bits per channel and one level, with the same sampler, whose two filters are the same;
+// - vertex shader, viewport, scissor and all that the vertex shader reads are the same: the same place, or the same bytes;
+// - the corners have the same position, texture coordinate and color, and make one upright rectangle or one triangle, so that no draw touches a pixel twice.
+// Measured on the phone in the render server: 1.0 ms less per job in the notification center and in unlock.
+#ifndef NM_DRAWN_ONCE_DEFAULT
+#define NM_DRAWN_ONCE_DEFAULT 1
+#endif
+static bool nm_v2_drawn_once(void) {
+    static const bool sOn = [] {
+        const char *e = getenv("NATIVE_METAL_DRAWN_ONCE");
+        return (e && (e[0] == '0' || e[0] == '1') && !e[1] ? e[0] == '1' : NM_DRAWN_ONCE_DEFAULT != 0) && nm_v2_drop_pictures() && nm_v2_drop_exact() == 2u;
+    }();
+    return sOn;
 }
 // NATIVE_METAL_LOOSE_SHAPES: from how many vertices on a draw that does not read the framebuffer leaves the GPU's ordering of overlapping
 // triangles (nm_pm4_a740_set_loose_shapes). 0: never. Without it 48 in the render server and 0 elsewhere: Control Center's round shapes have
@@ -11905,6 +11935,25 @@ struct NMV2DropDraw {
     int32_t base;
     bool fill, covers, indexed, wide;
 };
+@class NMV2RenderPipelineState, NMV2SamplerState;
+// See nm_v2_drawn_once. The draw recorded last, if it is an opaque picture that the next one may repeat.
+struct NMV2OnceBelow {
+    static constexpr uint32_t kSlots = 8u;
+    NMV2DropDraw draw;
+    __unsafe_unretained NMV2RenderPipelineState *pipeline;
+    __unsafe_unretained NMV2Texture *texture;
+    __unsafe_unretained NMV2SamplerState *sampler;
+    __unsafe_unretained NMV2Buffer *buffers[kSlots];  // of the vertex shader
+    __unsafe_unretained NMV2TransientBO *small[kSlots];
+    uint64_t offsets[kSlots], sizes[kSlots];
+    uint32_t bound, draws, dispatches;
+    bool on;
+};
+struct NMV2DrawnOnce {
+    NMV2DropDraw below, over;
+    uint32_t held, places;
+    NMV2RepeatDraw::Place place[kNMV2RepeatPlaces];
+};
 // The wide formats that QuartzCore calls w40a (552, 553) and w30r (554, 555): 10 bits per color, code 384 is 0 and 894 is 1, 553 and 555 with the
 // sRGB curve. The GPU has no such format. The memory that everyone else sees, an IOSurface for example, holds Apple's bits (_packed). A shader or a
 // pass gets half floats, which are true for one command buffer only: a compute shader unpacks them before their first use and packs them before the
@@ -12515,6 +12564,7 @@ static constexpr uint32_t kNMV2MaxSamplerSlots = 16;
     uint8_t _glirBitcodeType;
     BOOL _glirCompiled;
     BOOL _isOpenCL;
+    BOOL _drawnOnce;       // compiled with NM_AIR_FLAG_DRAWN_ONCE
     NSData *_specializedBitcodeData; // Cached wrapped AIR bitcode specialized via Apple _MTLLibrary for DAG stitching
     NSArray *_dependentLibraries; // MTLCompileOptions.libraries of the owning library (linked at compile)
     BOOL _isStitched;
@@ -13043,6 +13093,11 @@ static constexpr uint32_t kNMV2MaxVertexAttrs = 16;
     BOOL _plainCoverage;             // it rasterizes, without alpha to coverage
     uint8_t _knownVertexShader;      // nm_v2_known_vertex_shader
     std::atomic<uint8_t> _dropKind;  // NMV2DropKind, worked out at the first draw
+    MTLRenderPipelineDescriptor *_onceFrom;  // for nm_v2_once_ready; nil: this pipeline is neither of the two draws
+    NMV2RenderPipelineState *_once;          // of the second: the one draw
+    uint64_t _onceColor;                     // the compiler's number, 0: another kind of shader
+    BOOL _onceOpaque;
+    std::atomic<uint8_t> _onceState;         // 0: not asked for, 1: in the making, 2: known
     NSString *_label;
 }
 @property(readonly, nullable) NSString *label;
@@ -14031,6 +14086,9 @@ static std::unordered_map<std::string, NMV2ProfAgg> &nm_v2_prof_map(void) {
     uint32_t _drawsAtCommit;
     uint32_t _dispatchesAtCommit;
     std::vector<NMV2DropDraw> _dropDraws;
+    NMV2OnceBelow _onceBelow;
+    std::vector<NMV2DrawnOnce> _drawnOnce;
+    uint32_t _onceCounts[4];  // asked, bound, shader, late
     std::vector<NMV2RepeatDraw> _repeatDraws;
     uint32_t _repeatCounts[kNMV2RepeatCounts];
     const void *_base0Batch;  // the batch of the last pass, nm_v2_base0_on only
@@ -21838,6 +21896,7 @@ static BOOL nm_v2_compile_air_function_ex(NMV2DeviceState *st, NMV2Function *fn,
             req.flags |= NM_AIR_FLAG_BINNING_PASS;
         }
         if (exactGroups) req.flags |= NM_AIR_FLAG_EXACT_GROUPS;
+        if (fn->_drawnOnce) req.flags |= NM_AIR_FLAG_DRAWN_ONCE;
         req.global_addr_buffer_mask = globalAddrBufferMask;
         const uint32_t clampedUboSpec =
             (uboSpecCount > 0u && uboSpecSlots && uboSpecOffsets && uboSpecValues)
@@ -22061,7 +22120,7 @@ static BOOL nm_v2_compile_air_function_ex(NMV2DeviceState *st, NMV2Function *fn,
                 : [NSString stringWithFormat:@"nm_air_compile failed (status=%d)", (int)ast];
             // linked = functions handed to the linker (MTLLinkedFunctions + preloaded / compile-option
             // libraries): with status -9 (missing linked function) it tells whether any were offered.
-            nm_v2_oslog_err("AIR compile failed fn=%s stage=%lu status=%d linked=%lu detail=%s",
+            if (!fn->_drawnOnce) nm_v2_oslog_err("AIR compile failed fn=%s stage=%lu status=%d linked=%lu detail=%s",
                             fn->_name.UTF8String ?: "", (unsigned long)fn->_functionType,
                             (int)ast, (unsigned long)resolvedLinked.count, detail.UTF8String ?: "");
             nm_v2_diag_logf("AIR compile failed fn=%s stage=%lu status=%d linked=%lu detail=%s",
@@ -24128,6 +24187,7 @@ static NMV2Function *nm_v2_clone_compiled_function(NMV2Function *src) {
     fn->_device = src->_device;
     fn->_parentLibrary = src->_parentLibrary;
     fn->_isOpenCL = src->_isOpenCL;
+    fn->_drawnOnce = src->_drawnOnce;
     fn->_name = [src->_name copy];
     fn->_specializedName = [src->_specializedName copy];
     fn->_functionType = src->_functionType;
@@ -30576,6 +30636,63 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
     if (any) nm_v2_repeat_note(_repeatCounts);
     memset(_repeatCounts, 0, sizeof _repeatCounts);
 }
+// Position, texture coordinate and color of the corners of two draws with the same shader and matrices. The other texture coordinate is left out: no
+// shader with a number reads it, and QuartzCore leaves in it what was there.
+- (BOOL)_sameCorners:(const NMV2DropDraw &)a as:(const NMV2DropDraw &)b counts:(uint64_t *)counts {
+    uint8_t v[2][6][48];
+    for (uint32_t k = 0; k < 2u; ++k) {
+        const NMV2DropDraw &d = k ? b : a;
+        const uint8_t *at = d.buffers[0] ? [self _dropMemory:d.buffers[0] counts:counts] : d.small[0] ? (const uint8_t *)d.small[0]->_res.cpu_ptr : nullptr;
+        const uint8_t *index = d.indexed ? [self _dropMemory:d.buffers[3] counts:counts] : nullptr;
+        const uint64_t wide = d.wide ? 4u : 2u;
+        if (!at || d.count > 6u || d.stride != 48u || d.first || (d.indexed && (!index || d.count * wide > d.sizes[3]))) return NO;
+        for (uint32_t i = 0; i < d.count; ++i) {
+            uint32_t n = i;
+            if (d.indexed) {
+                n = 0u;
+                memcpy(&n, index + d.offsets[3] + i * wide, wide);
+                if (n == (d.wide ? 0xffffffffu : 0xffffu)) return NO;  // a restart
+            }
+            const int64_t from = (int64_t)n + (d.indexed ? (int64_t)d.base : (int64_t)d.start);
+            if (from < 0 || ((uint64_t)from + 1u) * 48u > d.sizes[0]) return NO;
+            memcpy(v[k][i], at + d.offsets[0] + (uint64_t)from * 48u, 48u);
+        }
+    }
+    for (uint32_t i = 0; i < a.count; ++i) {
+        uint16_t color[4];
+        memcpy(color, v[0][i] + 32, sizeof color);
+        for (uint16_t c : color) if ((c & 0x7c00u) == 0x7c00u) return NO;  // no number
+        if (memcmp(v[0][i], v[1][i], 24u) || memcmp(v[0][i] + 32, v[1][i] + 32, 8u)) return NO;
+    }
+    return YES;
+}
+// See nm_v2_drawn_once: decides about the draws that wait. The first ones that nobody needs any more go to `gone`, which says already what else is
+// taken out.
+- (void)_showDrawnOnce:(std::vector<uint32_t> &)gone counts:(uint64_t *)counts {
+    for (const NMV2DrawnOnce &o : _drawnOnce) {
+        if (o.below.batch != _batch || o.over.batch != _batch || o.below.pass != o.over.pass) continue;
+        if (std::find(gone.begin(), gone.end(), o.below.number) != gone.end() || std::find(gone.begin(), gone.end(), o.over.number) != gone.end()) continue;
+        bool same = true;
+        for (uint32_t i = 0; i < o.places && same; ++i) {
+            const auto &at = o.place[i];
+            const uint8_t *m[2];
+            for (uint32_t k = 0; k < 2u; ++k) {
+                m[k] = at.buffer[k] ? [self _dropMemory:at.buffer[k] counts:counts] : (const uint8_t *)at.small[k]->_res.cpu_ptr;
+                if (m[k]) m[k] += at.offset[k];
+            }
+            same = m[0] && m[1] && !memcmp(m[0], m[1], (size_t)at.bytes);
+        }
+        NMV2DrawPlace at;
+        if (!same || ![self _sameCorners:o.below as:o.over counts:counts] || ![self _dropPlace:at of:o.over counts:counts] || at.n != 1u) {
+            counts[kNMV2DropOncePlace] += 1u;
+            continue;
+        }
+        if (nm_v2_batch_show_held_draw(_batch, o.held, o.over.number) != NM_V2_OK) continue;
+        gone.push_back(o.below.number);
+        counts[kNMV2DropOnce] += 1u;
+        counts[kNMV2DropOnceKpx] += at.outer[0].pixels();
+    }
+}
 // Runs once, first of all at the commit.
 - (void)_dropHidden {
     std::vector<uint32_t> repeats;
@@ -30626,6 +30743,11 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
     }
     _dropDraws.clear();
     repeats.insert(repeats.end(), numbers, numbers + gone);  // in one call, it forgets the numbers
+    if (!early && !_drawnOnce.empty()) [self _showDrawnOnce:repeats counts:counts];
+    _drawnOnce.clear();
+    _onceBelow.on = false;
+    for (uint32_t i = 0; i < 4u; ++i) counts[kNMV2DropOnceAsked + i] += _onceCounts[i];
+    memset(_onceCounts, 0, sizeof _onceCounts);
     if (!repeats.empty() && nm_v2_batch_remove_draws(_batch, repeats.data(), (uint32_t)repeats.size()) != NM_V2_OK) gone = 0u, counts[kNMV2DropKpx] = counts[kNMV2DropPictures] = counts[kNMV2DropPictureKpx] = 0ULL;
     counts[kNMV2DropRemoved] = gone;
     if ((nm_v2_drop_mode() & 1u) && !nm_v2_drop_exact()) return;  // as before: silent
@@ -33217,6 +33339,7 @@ static void nm_v2_copy_promoted_linear_to_ubwc(NMV2CommandBuffer *cb,
     enc->_hasDrawnInPass = NO;
     enc->_repeats = nm_v2_repeat_mode() && !enc->_passOpenGLModeEnabled && !_ownPass;
     if (enc->_repeatLast) enc->_repeatLast->valid = false;
+    _onceBelow.on = false;
     enc->_drop = !_ownPass && nm_v2_drop_mode() && colorTextures[0] && rp.color_count == 1u && renderArrayLen <= 1u && !depth0Tex && !stencil0Tex &&
                  colorTextures[0]->_desc.sampleCount <= 1u && !enc->_passOpenGLModeEnabled;
     enc->_fbDirtyRectCount = 0u;
@@ -40957,6 +41080,7 @@ extern "C" void nm_v2_host_test_refuse_draws(int count) { gNMV2TestRefuse = coun
     NMV2DeviceState *st = nm_v2_cb_device_state(_cmdBuf);
     if (!st || !st->_dev || (_pendingIndexedDrawCount > 0u && ![self _flushPendingIndexedDraws])) return;
     if (_drop) [self _dropKeep];
+    _cmdBuf->_onceBelow.on = false;
     if (nm_v2_batch_cut_pass(st->_dev, _cmdBuf->_batch) != NM_V2_OK) {
         _cuts = 0u;
         return;
@@ -40977,6 +41101,7 @@ extern "C" void nm_v2_host_test_refuse_draws(int count) { gNMV2TestRefuse = coun
 
 - (BOOL)_flushDrawState {
     if (_drop) [self _dropKeep];  // an indirect draw
+    _cmdBuf->_onceBelow.on = false;
     return [self _flushDrawStateAndCommitDraw:nullptr];
 }
 
@@ -41046,6 +41171,162 @@ static NMV2DropKind nm_v2_drop_kind(__unsafe_unretained NMV2RenderPipelineState 
            _viewportTransformEnabled && _viewportCount == 1u && _scissorCount == 1u && !_hasCustomPrimitiveRestartIndex && !_ownsSlots &&
            (type == NM_PRIM_TRIANGLE_LIST || type == NM_PRIM_TRIANGLE_STRIP);
 }
+// See nm_v2_drawn_once. The compiler's number for this pipeline's color, and for the second draw the pipeline that replaces both. Worked out when it is
+// first asked for, not on this thread. false: not yet.
+#if NM_V2_HOST_TEST
+extern "C" { id (*nm_v2_host_test_drawn_once)(id function, uint64_t *color, BOOL *opaque) = nullptr; }  // instead of the compiler
+#endif
+#if NM_V2_HAS_AIR_COMPILER
+static NMV2Function *nm_v2_clone_function_for_compile(NMV2Function *src);
+#endif
+static bool nm_v2_once_ready(NMV2RenderPipelineState *p) {
+    if (p->_onceState.load(std::memory_order_acquire) == 2u) return true;
+    uint8_t was = 0u;
+    if (!p->_onceState.compare_exchange_strong(was, 1u, std::memory_order_acq_rel)) return was == 2u;
+    void (^make)(void) = ^{
+        MTLRenderPipelineDescriptor *d = [p->_onceFrom copy];
+        id<MTLDevice> device = p->_device;
+        NMV2Function *fs = nil;
+        uint64_t color = 0ULL;
+        BOOL opaque = NO;
+#if NM_V2_HOST_TEST
+        fs = nm_v2_host_test_drawn_once ? (NMV2Function *)nm_v2_host_test_drawn_once((id)p->_fragmentFunction, &color, &opaque) : nil;
+#elif NM_V2_HAS_AIR_COMPILER
+        fs = nm_v2_clone_function_for_compile(p->_fragmentFunction);
+        fs->_drawnOnce = YES;
+        if (device && nm_v2_compile_air_function_ex(nm_v2_state(device), fs, nil, nil, NO, YES, nullptr, nullptr, 1u, nullptr, d.fragmentPreloadedLibraries)) {
+            const NmAirReflection &r = fs->_airCompiled.reflection;
+            color = r.local_size[0] | (uint64_t)r.local_size[1] << 32;
+            opaque = (r.flags & NM_AIR_REFL_ONCE_OPAQUE) != 0u;
+        }
+#endif
+        if (color && d.colorAttachments[0].blendingEnabled) {
+            d.fragmentFunction = (id<MTLFunction>)fs;
+            d.colorAttachments[0].blendingEnabled = NO;
+            p->_once = (NMV2RenderPipelineState *)[device newRenderPipelineStateWithDescriptor:d error:nil];
+            if (!p->_once) color = 0ULL;
+        }
+        p->_onceColor = color; p->_onceOpaque = opaque;
+        p->_onceState.store(2u, std::memory_order_release);
+    };
+#if NM_V2_HOST_TEST
+    make();
+    return true;
+#else
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), make);
+    return false;
+#endif
+}
+// The one texture and the one bound sampler of the pixel shader. That the color is read with this one and not with one written in the shader is what the
+// compiler's number says (drawn_once.hpp); the list of those has the ones of the ways not taken as well.
+- (BOOL)_onceReads:(__unsafe_unretained NMV2RenderPipelineState *)p texture:(__unsafe_unretained NMV2Texture **)texture sampler:(__unsafe_unretained NMV2SamplerState **)sampler {
+    const uint64_t t = p->_fsUsedTexSlotMaskLo;
+    const uint32_t s = p->_fsUsedSampSlotMask;
+    if (!t || (t & (t - 1u)) || p->_fsUsedTexSlotMaskHi || !s || (s & (s - 1u)) || p->_fsArgbufTpPtrCount) return NO;
+    *texture = _slots->fragmentTextures[__builtin_ctzll(t)];
+    *sampler = _slots->fragmentSamplers[__builtin_ctz(s)];
+    return *texture && *sampler;
+}
+// What the vertex shader reads besides the corners, one bit for each slot. 0: not known.
+- (uint32_t)_onceVertexReads:(__unsafe_unretained NMV2RenderPipelineState *)p {
+    if (!p->_vsHasBindingReflection || p->_vsUsesArgbufSlots || p->_vsUsesBufferVaTable || p->_vsArgbufTpPtrCount || p->_vsRwBufSlotMask || p->_vsUsedTexSlotMaskLo ||
+        p->_vsUsedTexSlotMaskHi || p->_usesTier2Heaps || _vsVftMask || p->_vertexLinkedFunctions.count || !p->_knownVertexShader || !(_vsBufMask & 4u)) return 0u;
+    uint32_t reads = p->_vsUsedBufSlotMask | p->_vsUboSlotMask;
+    for (uint32_t i = 0; i < p->_vsDirectUboCount; ++i) {
+        if (p->_vsDirectUbos[i].isArgbufPtr) return 0u;
+        for (uint32_t slot : {(uint32_t)p->_vsDirectUbos[i].bufIndex, (uint32_t)p->_vsDirectUbos[i].dynBufIndex}) if (slot < 32u) reads |= 1u << slot;
+    }
+    const uint32_t corners = p->_knownVertexShader == 1u ? p->_vertexBindingSlotMask : 2u;
+    reads = (reads & _vsBufMask & ~corners) | 4u;  // the matrix
+    return reads >> NMV2OnceBelow::kSlots ? 0u : reads;
+}
+// After an opaque picture was noted: the next draw may be the same picture once more.
+- (void)_onceNote:(const NMV2DropDraw &)d {
+    __unsafe_unretained NMV2RenderPipelineState *p = _pipeline;
+    NMV2OnceBelow &k = _cmdBuf->_onceBelow;
+    if (d.count > 6u || ![self _onceReads:p texture:&k.texture sampler:&k.sampler]) return;
+    k.bound = [self _onceVertexReads:p];
+    if (!k.bound) return;
+    k.draw = d; k.pipeline = p;
+    for (uint32_t m = k.bound; m; m &= m - 1u) {
+        const uint32_t i = (uint32_t)__builtin_ctz(m);
+        k.buffers[i] = _slots->vertexBuffers[i];
+        k.small[i] = k.buffers[i] ? nil : _slots->vertexTransientBuffers[i];
+        k.offsets[i] = _slots->vertexOffsets[i];
+        k.sizes[i] = _slots->vertexSizes[i];
+    }
+    k.draws = _cmdBuf->_diagDrawCount + 1u;
+    k.dispatches = _cmdBuf->_diagDispatchCount;
+    k.on = true;
+}
+// Before the draw after it is recorded. YES: it is that picture as far as can be said now; `o` says what the commit has to compare.
+- (BOOL)_isOverItself:(BOOL)noted count:(uint32_t)count once:(NMV2DrawnOnce &)o {
+    NMV2OnceBelow &k = _cmdBuf->_onceBelow;
+    __unsafe_unretained NMV2RenderPipelineState *p = _pipeline, *q = k.pipeline;
+    __unsafe_unretained NMV2Texture *texture = nil;
+    __unsafe_unretained NMV2SamplerState *sampler = nil;
+    k.on = false;
+    if (!noted || !_drop || !p || k.draw.batch != _cmdBuf->_batch || k.draws != _cmdBuf->_diagDrawCount || k.dispatches != _cmdBuf->_diagDispatchCount ||
+        nm_v2_drop_kind(p) != kNMV2DropBlended || !p->_onceFrom || count != k.draw.count || ![self _onceReads:p texture:&texture sampler:&sampler] || texture != k.texture) return NO;
+    uint32_t *const counts = _cmdBuf->_onceCounts;
+    counts[0] += 1u;
+    const MTLPixelFormat f = texture->_desc.pixelFormat;
+    const NmA740SamplerDescParams &s = sampler->_params;
+    bool same = (f == MTLPixelFormatBGRA8Unorm || f == MTLPixelFormatRGBA8Unorm || f == MTLPixelFormatBGRA8Unorm_sRGB || f == MTLPixelFormatRGBA8Unorm_sRGB) &&
+                texture->_desc.mipmapLevelCount <= 1u && sampler->_hasParams && k.sampler->_hasParams && s.min_filter == s.mag_filter && s.max_anisotropy <= 1u &&
+                !memcmp(sampler->_a740Descriptor, k.sampler->_a740Descriptor, sizeof sampler->_a740Descriptor) &&
+                !memcmp(p->_vertexFunction->_bitCodeHash, q->_vertexFunction->_bitCodeHash, 32) && !memcmp(p->_vertexFunction->_fcHash, q->_vertexFunction->_fcHash, 32) &&
+                p->_knownVertexShader == q->_knownVertexShader && p->_vertexAttrCount == q->_vertexAttrCount && p->_vertexBindingCount == q->_vertexBindingCount &&
+                !memcmp(p->_vertexAttrs, q->_vertexAttrs, p->_vertexAttrCount * sizeof p->_vertexAttrs[0]) &&
+                !memcmp(p->_vertexBindingSlotMap, q->_vertexBindingSlotMap, p->_vertexBindingCount * sizeof p->_vertexBindingSlotMap[0]) &&
+                [self _onceVertexReads:p] == k.bound;
+    o.places = 0u;
+    for (uint32_t m = same ? k.bound : 0u; m && same; m &= m - 1u) {
+        const uint32_t i = (uint32_t)__builtin_ctz(m);
+        __unsafe_unretained NMV2Buffer *b = _slots->vertexBuffers[i];
+        __unsafe_unretained NMV2TransientBO *t = b ? nil : _slots->vertexTransientBuffers[i];
+        const uint64_t offset = _slots->vertexOffsets[i], size = _slots->vertexSizes[i];
+        if (b == k.buffers[i] && t == k.small[i] && offset == k.offsets[i] && size == k.sizes[i]) continue;
+        if (t && k.small[i] && t->_res.cpu_ptr && k.small[i]->_res.cpu_ptr) {  // setVertexBytes both times: the driver's own copies, which never change
+            same = size == k.sizes[i] && !memcmp((const uint8_t *)t->_res.cpu_ptr + offset, (const uint8_t *)k.small[i]->_res.cpu_ptr + k.offsets[i], (size_t)size);
+            continue;
+        }
+        const uint64_t bytes = [self _repeatBytes:i];
+        same = bytes && size >= bytes && k.sizes[i] >= bytes && o.places < kNMV2RepeatPlaces && (b || (t && t->_res.cpu_ptr)) &&
+               (k.buffers[i] || (k.small[i] && k.small[i]->_res.cpu_ptr));
+        if (same) o.place[o.places++] = {{k.buffers[i], b}, {k.small[i], t}, {k.offsets[i], offset}, bytes};
+    }
+    if (!same) { counts[1] += 1u; return NO; }
+    const bool ready[2] = {nm_v2_once_ready(p), nm_v2_once_ready(q)};  // ask for both at once
+    if (!ready[0] || !ready[1]) { counts[3] += 1u; return NO; }
+    if (!p->_onceColor || p->_onceColor != q->_onceColor || !q->_onceOpaque || !p->_once) { counts[2] += 1u; return NO; }
+    o.below = k.draw;
+    return YES;
+}
+// Records the one draw, and it waits. The draw itself follows as always. NO: that failed, and so would the draw.
+- (BOOL)_onceHold:(const NMV2DrawTail &)tail held:(int32_t &)held {
+    uint32_t pass = 0u;
+    const uint32_t before = nm_v2_batch_op_count(_cmdBuf->_batch);
+    NMV2RenderPipelineState *asked = _pipeline;
+    [self setRenderPipelineState:asked->_once];
+    const BOOL ok = [self _flushDrawStateAndCommitDraw:&tail];
+    [self setRenderPipelineState:asked];
+    held = ok ? nm_v2_batch_hold_draw(_cmdBuf->_batch, before, &pass) : -1;
+    return ok;
+}
+// After the second draw was noted.
+- (void)_onceDrawn:(NMV2DrawnOnce &)o held:(int32_t)held after:(size_t)drops {
+    const std::vector<NMV2DropDraw> &all = _cmdBuf->_dropDraws;
+    if (held < 0 || all.size() != drops + 1u) return;
+    o.over = all.back();
+    const NMV2DropDraw &a = o.below, &b = o.over;
+    if (a.type != b.type || a.indexed != b.indexed || a.stride != b.stride || a.first != b.first || memcmp(a.view, b.view, sizeof a.view) || memcmp(&a.clip, &b.clip, sizeof a.clip)) {
+        _cmdBuf->_onceCounts[1] += 1u;
+        return;
+    }
+    o.held = (uint32_t)held;
+    _cmdBuf->_drawnOnce.push_back(o);
+}
 - (void)_noteDrop:(const NMV2DrawTail &)tail indices:(__unsafe_unretained NMV2Buffer *)indices {
     __unsafe_unretained NMV2RenderPipelineState *p = _pipeline;
     NMV2DropDraw d{};
@@ -41084,6 +41365,7 @@ static NMV2DropKind nm_v2_drop_kind(__unsafe_unretained NMV2RenderPipelineState 
     d.batch = _cmdBuf->_batch;
     _cmdBuf->_dropDraws.push_back(d);
     if (d.fill || nm_v2_drop_pictures()) _dropPending += 1u;
+    if (p->_onceFrom && nm_v2_drop_kind(p) == kNMV2DropPicture) [self _onceNote:d];
 }
 
 // NATIVE_METAL_DROP_REPEATS, see nm_v2_repeat_mode. Whether this draw writes nothing but the stencil, and in a way that is the same done twice.
@@ -41243,8 +41525,14 @@ enum NMV2DrawAgain : uint32_t { kNMV2DrawAlways, kNMV2DrawSkip, kNMV2DrawStencil
     const NMV2DrawAgain again = _repeats ? [self _repeatBefore:drawTail] : kNMV2DrawAlways;
     if (again == kNMV2DrawSkip) return;
     const BOOL note = _drop && [self _dropWanted:pt count:vertexCount instances:instanceCount];
+    NMV2DrawnOnce once;
+    int32_t held = -1;
+    const BOOL twice = __builtin_expect(_cmdBuf->_onceBelow.on, 0) && [self _isOverItself:note count:(uint32_t)vertexCount once:once];
+    if (__builtin_expect(twice, 0) && ![self _onceHold:drawTail held:held]) return;
+    const size_t drops = _cmdBuf->_dropDraws.size();
     if (![self _flushDrawStateAndCommitDraw:&drawTail]) return;
     if (note) [self _noteDrop:drawTail indices:nil];
+    if (__builtin_expect(twice, 0)) [self _onceDrawn:once held:held after:drops];
     _hasDrawnInPass = YES;
     _cmdBuf->_diagDrawCount += 1u;
     _cmdBuf->_hasGpuCommands = YES;
@@ -41331,6 +41619,8 @@ enum NMV2DrawAgain : uint32_t { kNMV2DrawAlways, kNMV2DrawSkip, kNMV2DrawStencil
         }
     }
     const BOOL note = _drop && [self _dropWanted:pt count:indexCount instances:instanceCount];
+    NMV2DrawnOnce once;
+    const BOOL twice = __builtin_expect(_cmdBuf->_onceBelow.on, 0) && [self _isOverItself:note count:(uint32_t)indexCount once:once];
     if (ib != _lastPendingDrawIb) {
         nm_v2_cb_retain_fast(_cmdBuf, ib);
     }
@@ -41467,8 +41757,12 @@ enum NMV2DrawAgain : uint32_t { kNMV2DrawAlways, kNMV2DrawSkip, kNMV2DrawStencil
 
 regularIndexed:
     fill();
+    int32_t held = -1;
+    if (__builtin_expect(twice, 0) && ![self _onceHold:drawTail held:held]) return;
+    const size_t drops = _cmdBuf->_dropDraws.size();
     if (![self _flushDrawStateAndCommitDraw:&drawTail]) return;
     if (note) [self _noteDrop:drawTail indices:ib];
+    if (__builtin_expect(twice, 0)) [self _onceDrawn:once held:held after:drops];
     _hasDrawnInPass = YES;
     _cmdBuf->_diagDrawCount += 1u;
     _cmdBuf->_hasGpuCommands = YES;
@@ -49247,6 +49541,7 @@ static NMV2Function *nm_v2_clone_function_for_compile(NMV2Function *src) {
     fn->_device = src->_device;
     fn->_parentLibrary = src->_parentLibrary;
     fn->_isOpenCL = src->_isOpenCL;
+    fn->_drawnOnce = src->_drawnOnce;
     fn->_name = [src->_name copy];
     fn->_specializedName = [src->_specializedName copy];
     fn->_functionType = src->_functionType;
@@ -50664,6 +50959,19 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
     pso->_vertexFunction = vsFn;
     pso->_plainCoverage = descriptor.isRasterizationEnabled && !descriptor.isAlphaToCoverageEnabled;
     if (nm_v2_drop_mode()) pso->_knownVertexShader = nm_v2_known_vertex_shader(vsFn->_sourceHash);
+    if (nm_v2_drawn_once() && pso->_knownVertexShader && !fsFn->_drawnOnce && !fsResolvedLinked.count && !vsResolvedLinked.count && !logicOpEnabled && !descriptor.isAlphaToOneEnabled &&
+        (descriptor.colorAttachments[0].pixelFormat == MTLPixelFormatBGRA8Unorm || descriptor.colorAttachments[0].pixelFormat == MTLPixelFormatRGBA8Unorm) &&
+        (!blendEnable || (srcRgb == NM_BLEND_ONE && srcAlpha == NM_BLEND_ONE && dstRgb == NM_BLEND_ONE_MINUS_SRC_ALPHA && dstAlpha == NM_BLEND_ONE_MINUS_SRC_ALPHA &&
+                          rgbOp == NM_BLEND_OP_ADD && alphaOp == NM_BLEND_OP_ADD))) {
+        // Corners as _sameCorners: looks at them. The shader that reads them itself has no other kind.
+        bool usual = pso->_knownVertexShader == 2u;
+        if (!usual && bindingCount == 1u && bindingStrides[0] == 48u && !bindingDynamicStrideMask) {
+            usual = attrCount && parsedAttrMetalLoc[0] == 0u && !parsedAttrs[0].offset;
+            for (uint32_t i = 1u; i < attrCount; ++i)
+                usual &= parsedAttrMetalLoc[i] == 1u ? parsedAttrs[i].offset == 16u : parsedAttrMetalLoc[i] == 3u ? parsedAttrs[i].offset == 32u : true;
+        }
+        if (usual) pso->_onceFrom = [descriptor copy];
+    }
     pso->_fragmentFunction = fsFn;
     pso->_vertexLinkedFunctions = [vsResolvedLinked copy];
     pso->_fragmentLinkedFunctions = [fsResolvedLinked copy];
@@ -52258,6 +52566,17 @@ extern "C" void nm_v2_host_test_set_vertex_reads(id<MTLFunction> fn, uint32_t sl
     if (!uboBytes) return;
     f->_uboSlotMask = 1u << uboSlot;
     f->_uboSlotSizes[uboSlot] = uboBytes;
+}
+// Samplers that the source mentions: the reflection has them whether the compiled variant uses them or not.
+extern "C" void nm_v2_host_test_set_inline_samplers(id<MTLFunction> fn, uint32_t count) {
+    NMV2Function *f = (NMV2Function *)fn;
+    f->_inlineSamplerCount = MIN(count, kNMV2MaxInlineSamplers);
+    for (uint32_t i = 0; i < f->_inlineSamplerCount; ++i) { f->_inlineSamplers[i] = NMV2InlineSamplerSlot{}; f->_inlineSamplers[i].slot = 176u + i; }
+}
+extern "C" void nm_v2_host_test_set_samplers(id<MTLFunction> fn, uint32_t slots) { ((NMV2Function *)fn)->_usedSampSlotMask = (uint16_t)slots; }
+extern "C" uint64_t nm_v2_host_test_pipeline_words(id<MTLRenderPipelineState> pso, BOOL once) {  // where the prepared state of a pipeline is
+    NMV2RenderPipelineState *p = (NMV2RenderPipelineState *)pso;
+    return once ? (p->_once ? p->_once->_sdsVa : 0ULL) : p->_sdsVa;
 }
 extern "C" uint32_t nm_v2_host_test_color0(id<MTLRenderPipelineState> pso) {  // format and write mask
     const NmV2RenderPipelineMrtState &m = ((NMV2RenderPipelineState *)pso)->_mrtExt.mrts[0];

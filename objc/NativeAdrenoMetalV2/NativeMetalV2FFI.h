@@ -237,6 +237,10 @@ uint32_t nm_v2_batch_op_count(const NmV2CommandBatch *batch);
 // Names the draw recorded last (its render pass goes to *pass), or returns -1; and takes named draws out again before the commit.
 int32_t nm_v2_batch_mark_draw(NmV2CommandBatch *batch, uint32_t *pass);
 int32_t nm_v2_batch_remove_draws(NmV2CommandBatch *batch, const uint32_t *numbers, uint32_t count);
+// Names a draw recorded since nm_v2_batch_op_count was `since`, and makes it wait: without nm_v2_batch_show_held_draw it is as if it had not been recorded.
+int32_t nm_v2_batch_hold_draw(NmV2CommandBatch *batch, uint32_t since, uint32_t *pass);
+// Draws the one that waits, and `instead` no more. On an error nothing changes. Before nm_v2_batch_remove_draws, which forgets the numbers.
+int32_t nm_v2_batch_show_held_draw(NmV2CommandBatch *batch, uint32_t held, uint32_t instead);
 uint64_t nm_v2_take_removed_draw_flips(void);
 // Cutting a long render pass into several submissions, see nm_v2_cut_part. Right after a pass was begun: measure it, and where is it to be
 // cut (draw numbers, rising, up to `room`)? part_us 0 only measures. Then nm_v2_batch_cut_pass before those draws: none of the state is set
