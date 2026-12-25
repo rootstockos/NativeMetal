@@ -24256,6 +24256,9 @@ static NMV2Function *nm_v2_clone_compiled_function(NMV2Function *src) {
         fn->_airCompiled = src->_airCompiled;
         fn->_hasAirCompiled = YES;
         fn->_airCompiledOwner = src->_airCompiledOwner ?: src;
+        // One that is still being made is not waited for: the clone then makes its own.
+        fn->_binningVariant = src->_binningVariant;
+        fn->_binningVariantAttempted = src->_binningVariantAttempted && src->_binningVariant != nil;
     }
 #endif
     return fn;
