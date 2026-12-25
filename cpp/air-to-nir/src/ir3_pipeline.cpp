@@ -1,5 +1,8 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 #include "air_to_nir_internal.hpp"
+#ifdef NM_AIR_HAS_MESA
+#include "exact_groups.hpp"
+#endif
 #include "air_to_nir/mtlb_parser.hpp"
 
 #include <algorithm>
@@ -5982,7 +5985,8 @@ bool lower_fs_deriv_to_shfl_xor(nir_shader *nir, uint32_t chip_id) {
 bool run_frontend_nir_passes(nir_shader *nir, std::string &budget_err,
                              bool has_imageblock_write = false,
                              uint32_t chip_id = 0u,
-                             bool *out_used_shfl_deriv = nullptr) {
+                             bool *out_used_shfl_deriv = nullptr,
+                             bool exact_groups = false) {
     nir_lower_continue_constructs(nir);
     promote_readonly_ssbo_can_reorder(nir);
     mark_readonly_global_loads(nir);
@@ -6007,6 +6011,7 @@ bool run_frontend_nir_passes(nir_shader *nir, std::string &budget_err,
         }
     }
 
+    if (exact_groups) lower_exact_groups(nir);  // after the imageblock writes above, which look for the plain index
     nir_lower_system_values(nir);
     if (nir->info.stage == MESA_SHADER_COMPUTE) {
         nir_lower_compute_system_values_options cs_opts{};
@@ -11399,7 +11404,7 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
     std::string budget_err;
     bool used_shfl_deriv = false;
     if (!run_frontend_nir_passes(nir, budget_err, res.meta.has_imageblock_write,
-                                 chip_id, &used_shfl_deriv)) {
+                                 chip_id, &used_shfl_deriv, opts.exact_groups && entry.stage == AirStage::Compute)) {
         ralloc_free(nir);
         res.status = NM_AIR_ERR_IR3_COMPILE_FAILED;
         res.error_detail = std::move(budget_err);

@@ -127,7 +127,7 @@ uint32_t last_bit_u32(uint32_t mask) {
 constexpr uint32_t kHarvestSemanticFlagsMask =
     NM_AIR_FLAG_ALLOW_FP16 | NM_AIR_FLAG_BINDLESS | NM_AIR_FLAG_FS_DESC_SET_1 |
     NM_AIR_FLAG_RASTER_SAMPLES_2 | NM_AIR_FLAG_RASTER_SAMPLES_4 |
-    NM_AIR_FLAG_SINGLE_SAMPLE | NM_AIR_FLAG_TIER2_ARGBUF;
+    NM_AIR_FLAG_SINGLE_SAMPLE | NM_AIR_FLAG_TIER2_ARGBUF | NM_AIR_FLAG_EXACT_GROUPS;
 
 std::mutex g_fc_harvest_mu;
 std::unordered_set<std::string> g_fc_harvest_seen;
@@ -1762,6 +1762,24 @@ bool eval_fc_global_u32(const nm::air::AirModule &mod,
 
 extern "C" {
 
+NmAirStatus nm_air_metallib_reads_group_layout(const uint8_t *metallib_bytes,
+                                               size_t metallib_size,
+                                               const char *function_name,
+                                               uint32_t *out_reads) {
+    if (!metallib_bytes || metallib_size == 0 || !out_reads) return NM_AIR_ERR_INVALID_ARGUMENT;
+    *out_reads = 0u;
+    nm::air::AirModule mod;
+    const nm::air::AirEntryPointMeta *entry = nullptr;
+    const NmAirStatus pst = parse_metallib_entry(metallib_bytes, metallib_size, function_name, mod, entry);
+    if (pst != NM_AIR_OK) return pst;
+    if (entry->stage != nm::air::AirStage::Compute) return NM_AIR_OK;
+    for (const auto &a : entry->inputs) if (!a.unused && nm::air::asks_for_group(a.kind)) *out_reads = 1u;
+    for (const auto &f : mod.functions) {   // OpenCL
+        if (f.name.rfind("air.get_local_size.", 0) == 0 || f.name.rfind("air.get_local_linear_id", 0) == 0) *out_reads = 1u;
+    }
+    return NM_AIR_OK;
+}
+
 NmAirStatus nm_air_metallib_inspect_reflection(const uint8_t *metallib_bytes,
                                                size_t metallib_size,
                                                const char *function_name,
@@ -2081,6 +2099,7 @@ NmAirStatus nm_air_compile(NmAirCompiler *compiler,
     lopts.single_sample = (req->flags & NM_AIR_FLAG_SINGLE_SAMPLE) != 0;
     lopts.tier2_argbuf = (req->flags & NM_AIR_FLAG_TIER2_ARGBUF) != 0;
     lopts.binning_pass = (req->flags & NM_AIR_FLAG_BINNING_PASS) != 0;
+    lopts.exact_groups = (req->flags & NM_AIR_FLAG_EXACT_GROUPS) != 0;
     lopts.capture_disasm = (req->flags & NM_AIR_FLAG_CAPTURE_DISASM) != 0;
     lopts.capture_nir = (req->flags & NM_AIR_FLAG_CAPTURE_NIR) != 0;
     lopts.raster_sample_count = lopts.single_sample

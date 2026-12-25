@@ -12866,6 +12866,9 @@ struct NMV2FastSpecEntry {
     BOOL _isTpgSpecialized;
     BOOL _isUboDivSpecialized;
     BOOL _needsWgsSpec;
+    BOOL _exactGroups;                              // compiled for a grid whose last groups are only partly full
+    std::atomic<bool> _exactAsked;                  // _exactPipeline is decided; nil: this kernel does not need one
+    NMV2ComputePipelineState *_exactPipeline;
     uint32_t _globalAddrBufMask;
     uint32_t _idivUboCount;
     uint32_t _idivUboSlots[8];
@@ -12881,6 +12884,7 @@ struct NMV2FastSpecEntry {
                                                            uboSpecOffsets:(const uint32_t *)uboSpecOffsets
                                                             uboSpecValues:(const uint32_t *)uboSpecValues
                                                                uboSpecKey:(NSString *)uboSpecKey;
+- (NMV2ComputePipelineState *)_pipelineForPartlyFullGroups;
 @end
 
 static constexpr uint32_t kNMV2MaxVertexBindings = 16;
@@ -14615,6 +14619,7 @@ static inline NMV2RenderPipelineState *nm_v2_as_render_pso(__unsafe_unretained i
                                                        uboSpecSlots:(const uint32_t *)uboSpecSlots
                                                      uboSpecOffsets:(const uint32_t *)uboSpecOffsets
                                                       uboSpecValues:(const uint32_t *)uboSpecValues
+                                                        exactGroups:(BOOL)exactGroups
                                                               error:(NSError **)error;
 @end
 
@@ -21723,7 +21728,8 @@ static BOOL nm_v2_compile_air_function_ex(NMV2DeviceState *st, NMV2Function *fn,
                                           uint32_t uboSpecCount = 0u,
                                           const uint32_t *uboSpecSlots = nullptr,
                                           const uint32_t *uboSpecOffsets = nullptr,
-                                          const uint32_t *uboSpecValues = nullptr) {
+                                          const uint32_t *uboSpecValues = nullptr,
+                                          BOOL exactGroups = NO) {
     if (outDeferred) *outDeferred = NO;
     if (fn && ![fn _ensureGlirCompiled:error]) {
         return NO;
@@ -21758,7 +21764,7 @@ static BOOL nm_v2_compile_air_function_ex(NMV2DeviceState *st, NMV2Function *fn,
         // P0-2 fast-path: if another thread already compiled this unspecialized/unlinked MTLFunction,
         // reuse its immutable IR3 + reflection immediately without freeing or rewriting ivars.
         if (!constantValues && resolvedLinked.count == 0 && rasterSampleCount <= 1u && !hasLocalOverride &&
-            !binningPass && globalAddrBufferMask == 0u && uboSpecCount == 0u &&
+            !binningPass && globalAddrBufferMask == 0u && uboSpecCount == 0u && !exactGroups &&
             fn->_hasAirCompiled && fn->_ir3Bytecode && fn->_ir3Bytecode.length > 0) {
             return YES;
         }
@@ -21818,6 +21824,7 @@ static BOOL nm_v2_compile_air_function_ex(NMV2DeviceState *st, NMV2Function *fn,
         if (binningPass) {
             req.flags |= NM_AIR_FLAG_BINNING_PASS;
         }
+        if (exactGroups) req.flags |= NM_AIR_FLAG_EXACT_GROUPS;
         req.global_addr_buffer_mask = globalAddrBufferMask;
         const uint32_t clampedUboSpec =
             (uboSpecCount > 0u && uboSpecSlots && uboSpecOffsets && uboSpecValues)
@@ -24790,6 +24797,53 @@ static NMV2VisibleFunctionTable *nm_v2_new_visible_function_table(id<MTLDevice> 
 - (id<MTLVisibleFunctionTable>)newVisibleFunctionTableWithDescriptor:(MTLVisibleFunctionTableDescriptor *)descriptor {
     return nm_v2_new_visible_function_table(_device, descriptor);
 }
+// Metal tells a kernel how many threads there are in its group, also in a group at the edge of dispatchThreads that is only partly full; the GPU
+// knows only the full size. A kernel that asks for it gets a second pipeline, made at the first such dispatch. NATIVE_METAL_EXACT_GROUPS=0: never.
+- (NMV2ComputePipelineState *)_pipelineForPartlyFullGroups {
+#if NM_V2_HAS_AIR_COMPILER
+    if (!_exactAsked.load(std::memory_order_acquire)) {
+        static const BOOL sOn = []() -> BOOL {
+            const char *e = getenv("NATIVE_METAL_EXACT_GROUPS");
+            return !e || e[0] == '\0' || e[0] != '0';
+        }();
+        NMV2ComputePipelineState *made = nil;
+        uint32_t reads = 0u;
+        id<MTLDevice> dev = _device;
+        if (sOn && dev && !_exactGroups && _hasAirCompiled && _function && _function->_metallibData.length > 0 &&
+            nm_air_metallib_reads_group_layout((const uint8_t *)_function->_metallibData.bytes, _function->_metallibData.length,
+                                               _function->_name.UTF8String, &reads) == NM_AIR_OK && reads) {
+            NSError *err = nil;
+            made = (NMV2ComputePipelineState *)[(NMV2DeviceMethods *)dev _newComputePipelineStateWithFunction:_function
+                                                                                              linkedFunctions:_linkedFunctionsDescriptor
+                                                                                           preloadedLibraries:_preloadedLibraries
+                                                                                                        label:_label
+                                                                                            localSizeOverride:nullptr
+                                                                                         globalAddrBufferMask:_globalAddrBufMask
+                                                                                                 uboSpecCount:0u
+                                                                                                 uboSpecSlots:nullptr
+                                                                                               uboSpecOffsets:nullptr
+                                                                                                uboSpecValues:nullptr
+                                                                                                  exactGroups:YES
+                                                                                                        error:&err];
+            const char *why = made ? nullptr : err.localizedDescription.UTF8String ?: "?";
+            if (made && made->_maxThreads != 0u && (_maxThreads == 0u || made->_maxThreads < _maxThreads)) {   // the program was told a larger limit
+                made = nil;
+                why = "only for smaller groups";
+            }
+            if (why) nm_v2_diag_logf("no pipeline for partly full groups fn=%s: %s", _function->_name.UTF8String ?: "?", why);
+        }
+        NMV2_LOCK(self) {
+            if (!_exactAsked.load(std::memory_order_relaxed)) {
+                _exactPipeline = made;
+                _exactAsked.store(true, std::memory_order_release);
+            }
+        }
+    }
+    return _exactPipeline ?: self;
+#else
+    return self;
+#endif
+}
 - (BOOL)_eligibleForTpgSpecialization {
     return (!_isTpgSpecialized &&
             (_pvtmemSizePerItem != 0u || _threadsizeMode == 1u || _needsWgsSpec) &&
@@ -24889,6 +24943,7 @@ static NMV2VisibleFunctionTable *nm_v2_new_visible_function_table(id<MTLDevice> 
                                                           uboSpecSlots:uboSpecSlots
                                                         uboSpecOffsets:uboSpecOffsets
                                                          uboSpecValues:uboSpecValues
+                                                           exactGroups:_exactGroups
                                                                  error:&specErr];
     NMV2ComputePipelineState *result =
         [specPso isKindOfClass:[NMV2ComputePipelineState class]]
@@ -37032,6 +37087,11 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
         return;
     }
     NMV2ComputePipelineState *origPipe = _unspecializedPipeline ? _unspecializedPipeline : _pipeline;
+    if (nonUniformThreads.width != 0u &&
+        (nonUniformThreads.width % threadsPerThreadgroup.width != 0u || nonUniformThreads.height % threadsPerThreadgroup.height != 0u ||
+         nonUniformThreads.depth % threadsPerThreadgroup.depth != 0u)) {
+        origPipe = [origPipe _pipelineForPartlyFullGroups];
+    }
     uint32_t largeBufMask = 0u;
     if (origPipe->_hasAirCompiled && origPipe->_function) {
         const uint32_t openClShiftSpec = origPipe->_isOpenCL ? 3u : 0u;
@@ -49280,6 +49340,7 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
                                          uboSpecSlots:nullptr
                                        uboSpecOffsets:nullptr
                                         uboSpecValues:nullptr
+                                          exactGroups:NO
                                                 error:error];
 }
 
@@ -49293,8 +49354,9 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
                                                        uboSpecSlots:(const uint32_t *)uboSpecSlots
                                                      uboSpecOffsets:(const uint32_t *)uboSpecOffsets
                                                       uboSpecValues:(const uint32_t *)uboSpecValues
+                                                        exactGroups:(BOOL)exactGroups
                                                               error:(NSError **)error {
-    NMV2CompileNote note(localSizeOverride || globalAddrBufferMask || uboSpecCount ? "dispatch" : "compute");
+    NMV2CompileNote note(exactGroups ? "edge" : localSizeOverride || globalAddrBufferMask || uboSpecCount ? "dispatch" : "compute");
     if (note.on()) {
         NMV2CompileNote::add(note.names, label);
         note.names += ':';
@@ -49329,7 +49391,7 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
             (fn->_isStitched && fn->_stitchData != nil && !fn->_stitchData->_nodes.empty());
     }
     const BOOL needsCloneCompile =
-        hasAirSource && (hasLocalOverride || globalAddrBufferMask != 0u || uboSpecCount > 0u ||
+        hasAirSource && (hasLocalOverride || globalAddrBufferMask != 0u || uboSpecCount > 0u || exactGroups ||
                          (resolvedLinked.count > 0 && missingLinked == 0));
     if (needsCloneCompile) {
         NMV2Function *specFn = nm_v2_clone_function_for_compile(fn);
@@ -49337,7 +49399,7 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
                                            hasLocalOverride ? localSizeOverride : nullptr,
                                            preloadedLibraries, NO,
                                            globalAddrBufferMask,
-                                           uboSpecCount, uboSpecSlots, uboSpecOffsets, uboSpecValues)) {
+                                           uboSpecCount, uboSpecSlots, uboSpecOffsets, uboSpecValues, exactGroups)) {
             nm_v2_diag_logf("newComputePipelineState -> nil (spec/linked compile failed fn=%s err=%s)",
                             fn->_name.UTF8String ?: "",
                             (error && *error) ? (*error).localizedDescription.UTF8String : "unknown");
@@ -49361,6 +49423,7 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
     (void)uboSpecSlots;
     (void)uboSpecOffsets;
     (void)uboSpecValues;
+    (void)exactGroups;
     if (resolvedLinked.count > 0) {
         missingLinked += (uint32_t)resolvedLinked.count;
     }
@@ -49386,6 +49449,9 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
             fn->_inlineSamplerCount, globalAddrBufferMask, uboSpecCount,
         };
         CC_SHA256_Update(&lctx, layoutWords, (CC_LONG)sizeof(layoutWords));
+        if (exactGroups) CC_SHA256_Update(&lctx, "exact groups", 12);
+        // Kernels that ask for the size of their group and for the size asked for can compile to the same code; only the first need _exactPipeline.
+        else if (fn->_csNumWorkgroupsConstid != 0xFCu) CC_SHA256_Update(&lctx, fn->_sourceHash, 32);
         if (uboSpecCount > 0u && uboSpecSlots && uboSpecOffsets && uboSpecValues) {
             const uint32_t n = (uboSpecCount <= 8u) ? uboSpecCount : 8u;
             CC_SHA256_Update(&lctx, uboSpecSlots, (CC_LONG)(n * sizeof(uint32_t)));
@@ -49632,6 +49698,7 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
     pso->_preloadedLibraries = preloadedLibraries.count > 0 ? [preloadedLibraries copy] : nil;
     pso->_isTpgSpecialized = hasLocalOverride;
     pso->_globalAddrBufMask = globalAddrBufferMask;
+    pso->_exactGroups = exactGroups;
     return nm_v2_publish_pipeline(st, cacheKey, pso);
 }
 
@@ -52325,6 +52392,13 @@ extern "C" uint64_t nm_v2_host_test_owned_tex_pool_count(id<MTLDevice> device) {
     return cnt;
 }
 
+// Whether the last dispatch ran a pipeline for partly full groups, the grid it was given and the compiled code.
+extern "C" BOOL nm_v2_host_test_exact_groups(id<MTLComputeCommandEncoder> encoder, uint32_t grid[3], NSData **code) {
+    NMV2ComputeCommandEncoder *e = (NMV2ComputeCommandEncoder *)encoder;
+    for (int k = 0; k < 3; ++k) grid[k] = e->_hasLastDpWords ? e->_lastDpWords[4 + k] : ~0u;
+    if (code) *code = e->_pipeline->_function->_ir3Bytecode;
+    return e->_pipeline->_exactGroups;
+}
 extern "C" uint32_t nm_v2_host_test_texture_hw_sample_count(id<MTLTexture> tex) {
     return [(id)tex isKindOfClass:[NMV2Texture class]] ? nm_v2_tex_hw_sample_count((NMV2Texture *)tex) : 0u;
 }

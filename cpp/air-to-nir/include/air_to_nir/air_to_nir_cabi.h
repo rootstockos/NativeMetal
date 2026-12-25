@@ -62,6 +62,7 @@ enum NmAirCompileFlags {
     NM_AIR_FLAG_SINGLE_SAMPLE    = 1u << 8, /* Lower texture2d_ms/MS fb-fetch/sample queries to 1x 2D */
     NM_AIR_FLAG_TIER2_ARGBUF     = 1u << 9, /* Lower air.indirect_buffer pointers as Tier-2 64-bit GlobalAddr / desc_set 2&3 */
     NM_AIR_FLAG_BINNING_PASS     = 1u << 10, /* Compile position-only VSC binning VS variant (ir3 v->binning) */
+    NM_AIR_FLAG_EXACT_GROUPS     = 1u << 11, /* Compute: for a dispatchThreads whose last groups are only partly full; base_group holds the grid */
 };
 
 enum NmAirReflectionFlags {
@@ -609,6 +610,13 @@ NmAirStatus nm_air_metallib_inspect_argument_buffer(const uint8_t *metallib_byte
                                                     uint32_t func_constant_count,
                                                     NmAirInspectedArgBuf *out_argbuf);
 void        nm_air_free_inspected_argument_buffer(NmAirInspectedArgBuf *argbuf);
+
+/* Whether a kernel asks for values that differ in a group that is only partly full (its size, the index of a thread in it, the numbers of its SIMD
+ * groups and quad groups), so that NM_AIR_FLAG_EXACT_GROUPS can make a difference. Reads the metadata only. */
+NmAirStatus nm_air_metallib_reads_group_layout(const uint8_t *metallib_bytes,
+                                               size_t metallib_size,
+                                               const char *function_name,
+                                               uint32_t *out_reads);
 
 /* Thread-safe for concurrent calls sharing a single live NmAirCompiler* (matching Mesa Turnip's
  * immutable ir3_compiler contract: each compile owns independent bitcode/NIR/IR3 state while

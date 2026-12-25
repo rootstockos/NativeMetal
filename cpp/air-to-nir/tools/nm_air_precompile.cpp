@@ -20,7 +20,7 @@ namespace {
 constexpr uint32_t kPrecompileSemanticFlagsMask =
     NM_AIR_FLAG_ALLOW_FP16 | NM_AIR_FLAG_BINDLESS | NM_AIR_FLAG_FS_DESC_SET_1 |
     NM_AIR_FLAG_RASTER_SAMPLES_2 | NM_AIR_FLAG_RASTER_SAMPLES_4 |
-    NM_AIR_FLAG_SINGLE_SAMPLE | NM_AIR_FLAG_TIER2_ARGBUF;
+    NM_AIR_FLAG_SINGLE_SAMPLE | NM_AIR_FLAG_TIER2_ARGBUF | NM_AIR_FLAG_EXACT_GROUPS;
 
 bool precompile_single_sample_enabled(uint32_t chip_id) {
     const char *env = std::getenv("NATIVE_METAL_SINGLE_SAMPLE");

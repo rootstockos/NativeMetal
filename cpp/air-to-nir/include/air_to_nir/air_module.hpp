@@ -241,7 +241,25 @@ enum class AirArgKind : uint8_t {
     ArgumentBuffer,
     VisibleFunctionTable,
     Imageblock,
+    DispatchThreadsPerThreadgroup,     // as asked for in the dispatch, also in a group that is only partly full
+    DispatchSimdgroupsPerThreadgroup,
+    DispatchQuadgroupsPerThreadgroup,
 };
+
+// Values that are others in a group that is only partly full.
+constexpr bool asks_for_group(AirArgKind k) {
+    switch (k) {
+        case AirArgKind::ThreadsPerThreadgroup:
+        case AirArgKind::ThreadIndexInThreadgroup:
+        case AirArgKind::ThreadIndexInSimdgroup:
+        case AirArgKind::ThreadIndexInQuadgroup:
+        case AirArgKind::SimdgroupIndexInThreadgroup:
+        case AirArgKind::SimdgroupsPerThreadgroup:
+        case AirArgKind::QuadgroupIndexInThreadgroup:
+        case AirArgKind::QuadgroupsPerThreadgroup: return true;
+        default: return false;
+    }
+}
 
 enum class AirInterpMode : uint8_t {
     Smooth = 0,

@@ -1,5 +1,8 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 #include "air_to_nir_internal.hpp"
+#ifdef NM_AIR_HAS_MESA
+#include "exact_groups.hpp"
+#endif
 
 #include <algorithm>
 #include <cmath>
@@ -3030,6 +3033,9 @@ private:
         return false;
     }
 
+    // What [[threads_per_threadgroup]] is. The index of a thread and what follows from it: lower_exact_groups.
+    nir_def *group_size() { return opts_.exact_groups ? exact_group_size(&b_) : nir_load_workgroup_size(&b_); }
+
     nir_def *effective_global_va(const PointerRef &p) {
         nir_def *base = p.global_va ? p.global_va : nir_imm_int64(&b_, 0);
         if (base->bit_size != 64) base = nir_u2u64(&b_, base);
@@ -3790,7 +3796,20 @@ private:
                 av.ssa = cast_sysval_to_type(nir_load_workgroup_id(&b_), tid);
                 break;
             case AirArgKind::ThreadsPerThreadgroup:
+                av.ssa = cast_sysval_to_type(group_size(), tid);
+                break;
+            case AirArgKind::DispatchThreadsPerThreadgroup:
                 av.ssa = cast_sysval_to_type(nir_load_workgroup_size(&b_), tid);
+                break;
+            case AirArgKind::DispatchSimdgroupsPerThreadgroup: {
+                meta_.uses_subgroups = true;
+                nir_def *n = group_threads(&b_, nir_load_workgroup_size(&b_));
+                av.ssa = cast_sysval_to_type(func_uses_sgm_ ? nir_ushr_imm(&b_, nir_iadd_imm(&b_, n, 31), 5) : simdgroups_for(&b_, n), tid);
+                break;
+            }
+            case AirArgKind::DispatchQuadgroupsPerThreadgroup:
+                meta_.uses_subgroups = true;
+                av.ssa = cast_sysval_to_type(nir_ushr_imm(&b_, nir_iadd_imm(&b_, group_threads(&b_, nir_load_workgroup_size(&b_)), 3), 2), tid);
                 break;
             case AirArgKind::ThreadgroupsPerGrid:
                 av.ssa = cast_sysval_to_type(nir_load_num_workgroups(&b_), tid);
@@ -3822,7 +3841,7 @@ private:
             case AirArgKind::SimdgroupsPerThreadgroup:
                 meta_.uses_subgroups = true;
                 if (func_uses_sgm_) {
-                    nir_def *wgs = nir_load_workgroup_size(&b_);
+                    nir_def *wgs = group_size();
                     nir_def *tot = nir_imul(&b_, nir_channel(&b_, wgs, 0),
                                             nir_imul(&b_, nir_channel(&b_, wgs, 1), nir_channel(&b_, wgs, 2)));
                     av.ssa = cast_sysval_to_type(nir_ushr_imm(&b_, nir_iadd_imm(&b_, tot, 31), 5), tid);
@@ -3852,7 +3871,7 @@ private:
                                 "air.quadgroups_per_threadgroup is only valid in compute shaders");
                 }
                 meta_.uses_subgroups = true;
-                nir_def *wgs = nir_load_workgroup_size(&b_);
+                nir_def *wgs = group_size();
                 nir_def *n = nir_imul(&b_, nir_imul(&b_, nir_channel(&b_, wgs, 0), nir_channel(&b_, wgs, 1)),
                                       nir_channel(&b_, wgs, 2));
                 av.ssa = cast_sysval_to_type(nir_ushr_imm(&b_, nir_iadd_imm(&b_, n, 3), 2), tid);
@@ -9109,7 +9128,7 @@ private:
                 res32 = pick_dim(nir_load_workgroup_id(&b_), 0u);
             } else if (starts_with(op, "air.get_local_size.") || starts_with(op, "air.get_enqueued_local_size.")) {
                 if (!a0()) return fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC, op + " missing dimension operand");
-                res32 = pick_dim(nir_load_workgroup_size(&b_), 1u);
+                res32 = pick_dim(starts_with(op, "air.get_local_size.") ? group_size() : nir_load_workgroup_size(&b_), 1u);
             } else if (starts_with(op, "air.get_num_groups.")) {
                 if (!a0()) return fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC, op + " missing dimension operand");
                 res32 = pick_dim(nir_load_num_workgroups(&b_), 1u);

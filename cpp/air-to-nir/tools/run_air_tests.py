@@ -304,6 +304,11 @@ def main():
         subprocess.check_call(mesa_cxxflags + [os.path.join(AIR_DIR, "tests", "test_raw_guard.cpp")] + raw_guard_objs + mesa_libs + ["-o", raw_guard_bin])
         subprocess.check_call([raw_guard_bin])
 
+        # 6b. What a kernel is told about a group that is only partly full (includes ir3_pipeline.cpp as well)
+        groups_bin = os.path.join(tmp, "test_exact_groups")
+        subprocess.check_call(mesa_cxxflags + [os.path.join(AIR_DIR, "tests", "test_exact_groups.cpp")] + raw_guard_objs + mesa_libs + ["-o", groups_bin])
+        subprocess.check_call([groups_bin])
+
         # 7. Targeted Pass B1+B2 (v6) synthetic AIR IR unit tests (ASan/UBSan + nir_validate + live IR3)
         v6_unit_bin = os.path.join(tmp, "test_air_v6_unit")
         subprocess.check_call(mesa_cxxflags + [os.path.join(AIR_DIR, "tests", "test_air_v6_unit.cpp")] + cache_objs + mesa_libs + ["-o", v6_unit_bin])
