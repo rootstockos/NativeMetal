@@ -20589,10 +20589,14 @@ static inline NMV2TransientBO *nm_v2_alloc_pooled_staging_bo(id<MTLDevice> devic
                                                              size_t allocBytes, BOOL zeroInit) {
     return nm_v2_alloc_pooled_staging_bo_state(nm_v2_state(device), initBytes, byteLen, allocBytes, zeroInit);
 }
-static inline NMV2DeviceState *nm_v2_cb_device_state(NMV2CommandBuffer *cb) {
-    if (!cb) return nil;
-    return cb->_deviceState ? cb->_deviceState : nm_v2_state(cb->_device);
+// Not retained, and callers do not retain it either: the command buffer holds its state for as long as it lives, and so does the device. This is asked for
+// several times per draw. Keep what comes out in an __unsafe_unretained variable, and out of blocks that outlive the command buffer.
+static inline __attribute__((always_inline)) const void *nm_v2_cb_device_ptr(__unsafe_unretained NMV2CommandBuffer *cb) {
+    if (!cb) return nullptr;
+    const void *own = (__bridge const void *)cb->_deviceState;
+    return __builtin_expect(own != nullptr, 1) ? own : (__bridge const void *)nm_v2_state(cb->_device);
 }
+#define nm_v2_cb_device_state(cb) ((__bridge NMV2DeviceState *)nm_v2_cb_device_ptr(cb))
 
 static inline uint64_t nm_v2_buffer_root_token(NMV2Buffer *buf) {
     if (!buf) return 0ULL;
@@ -20885,7 +20889,7 @@ static NmEmitStatus nm_v2_pack_ubo_or_stage(NMV2CommandBuffer *cmdBuf,
             : 262144ULL;
     const size_t copyBytes = (size_t)std::min<uint64_t>(sz, uboCapBytes);
     const size_t allocBytes = (copyBytes + 63u) & ~((size_t)63u);
-    NMV2DeviceState *st = nm_v2_cb_device_state(cmdBuf);
+    __unsafe_unretained NMV2DeviceState *st = nm_v2_cb_device_state(cmdBuf);
     BOOL needsDeferredStage = isPrivateNoCpuPtr;
     // #510 F9: Any IOSurface or `bytesNoCopy` host-import buffer (`_physRange.byteExtent > 0`) can
     // alias another live import token with `GpuDirty` state; route unaligned UBOs through submit-time
@@ -30689,7 +30693,7 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
 // Copies what changed to the IOSurface. Runs before anything that tells another reader the picture is ready.
 // What the CPU sees of a buffer at the commit, if it is what the GPU will see: nobody writes to it before. Else nullptr.
 - (const uint8_t *)_dropMemory:(__unsafe_unretained NMV2Buffer *)b counts:(uint64_t *)counts {
-    NMV2DeviceState *st = nm_v2_cb_device_state(self);
+    __unsafe_unretained NMV2DeviceState *st = nm_v2_cb_device_state(self);
     const uint32_t way = nm_v2_drop_exact();
     const bool ever = b->_gpuEverWritten.load(std::memory_order_acquire);
     // Buffers in a heap, in somebody else's memory or with new memory after a purge are not watched, so they count as written.
@@ -33549,7 +33553,7 @@ static void nm_v2_copy_promoted_linear_to_ubwc(NMV2CommandBuffer *cb,
     }
     enc->_cuts = enc->_cutNext = enc->_cutWaits = 0u;
     if (nm_v2_cut_part() != kNMV2CutOff && !_ownPass) {
-        NMV2DeviceState *cutSt = nm_v2_cb_device_state(self);
+        __unsafe_unretained NMV2DeviceState *cutSt = nm_v2_cb_device_state(self);
         const uint32_t why = enc->_twin ? kNMV2CutTwin : enc->_ownsSlots ? kNMV2CutParallel : resolveMask || rp.sample_count > 1u ? kNMV2CutSamples :
                              renderArrayLen > 1u ? kNMV2CutLayers : !cutSt || !cutSt->_dev ? kNMV2CutNoDevice : kNMV2CutPasses;
         nm_v2_cut_because(kNMV2CutPasses);
@@ -33579,7 +33583,7 @@ static void nm_v2_copy_promoted_linear_to_ubwc(NMV2CommandBuffer *cb,
 }
 - (void)_watchedJobDone {
     const uint64_t job = _watchedJob;
-    NMV2DeviceState *st = nm_v2_cb_device_state(self);
+    __unsafe_unretained NMV2DeviceState *st = nm_v2_cb_device_state(self);
     if (!job || !st || !st->_dev) return;
     _watchedJob = 0ULL;
     nm_v2_watch_job_done(st->_dev, job);
@@ -35672,7 +35676,7 @@ static BOOL nm_v2_blit_level_geometry(NMV2Texture *t, NSUInteger level, NSUInteg
     }
     const uint64_t stageSliceBytes = stagePitch * copyBy;
     const uint64_t stageTightBytes = stageSliceBytes * stageDepth;
-    NMV2DeviceState *blitSt = nm_v2_cb_device_state(_cmdBuf);
+    __unsafe_unretained NMV2DeviceState *blitSt = nm_v2_cb_device_state(_cmdBuf);
     const BOOL srcWrittenInCurBatch =
         nm_v2_cb_has_write_to_buffer_in_current_batch(blitSt, _cmdBuf, s, (uint64_t)sourceOffset, totalSrcSpan);
     if (!srcWrittenInCurBatch && _cmdBuf->_batch) {
@@ -40012,7 +40016,7 @@ extern "C" void nm_v2_host_test_refuse_draws(int count) { gNMV2TestRefuse = coun
     if (_pipelineStateDirty) {
         if (_pipeline->_vsPvtMemBO) nm_v2_cb_retain_fast(_cmdBuf, _pipeline->_vsPvtMemBO);
         if (_pipeline->_fsPvtMemBO) nm_v2_cb_retain_fast(_cmdBuf, _pipeline->_fsPvtMemBO);
-        NMV2DeviceState *sdsDevSt = nm_v2_cb_device_state(_cmdBuf);
+        __unsafe_unretained NMV2DeviceState *sdsDevSt = nm_v2_cb_device_state(_cmdBuf);
         const uint64_t curSdsEpoch =
             sdsDevSt != nil ? sdsDevSt->_smallBufEpochAtomic.load(std::memory_order_acquire) : 0ULL;
         const BOOL cachedPsoValid =
@@ -40876,7 +40880,7 @@ extern "C" void nm_v2_host_test_refuse_draws(int count) { gNMV2TestRefuse = coun
 
     BOOL tier2JustBound = NO;
     if (!_tier2HeapsBound) {
-        NMV2DeviceState *devSt = nm_v2_cb_device_state(_cmdBuf);
+        __unsafe_unretained NMV2DeviceState *devSt = nm_v2_cb_device_state(_cmdBuf);
         NmV2ResourceInfo t2Tex{}, t2Smp{};
         if (devSt && [devSt _getTier2HeapTokensTex:&t2Tex smp:&t2Smp create:_pipeline->_usesTier2Heaps]) {
             (void)nm_v2_batch_set_graphics_bindless(_cmdBuf->_batch, 2u, t2Tex.token_id,
@@ -41022,7 +41026,7 @@ extern "C" void nm_v2_host_test_refuse_draws(int count) { gNMV2TestRefuse = coun
         return (e && e[0] != '\0' && e[0] != '0') ? YES : NO;
     }();
     const BOOL emittedBindless = needVsBindless || needFsBindless || tier2JustBound;
-    NMV2DeviceState *constDevSt = (sReemitConstsOnBindless && emittedBindless) ? nm_v2_cb_device_state(_cmdBuf) : nil;
+    __unsafe_unretained NMV2DeviceState *constDevSt = (sReemitConstsOnBindless && emittedBindless) ? nm_v2_cb_device_state(_cmdBuf) : nil;
     const BOOL isA750 = constDevSt && (constDevSt->_devInfo.chip_id == NM_ADRENO750_CHIP_ID);
     if (pipelineJustChanged || (sReemitConstsOnBindless && isA750 && emittedBindless)) {
         if (_pipeline->_vsConstsUboIdx >= 0 && _pipeline->_vsConstantDataSize > 0) {
@@ -41315,7 +41319,7 @@ extern "C" void nm_v2_host_test_refuse_draws(int count) { gNMV2TestRefuse = coun
         return;
     }
     while (_cutNext < _cuts && _cutAt[_cutNext] <= draws) ++_cutNext;
-    NMV2DeviceState *st = nm_v2_cb_device_state(_cmdBuf);
+    __unsafe_unretained NMV2DeviceState *st = nm_v2_cb_device_state(_cmdBuf);
     if (!st || !st->_dev || (_pendingIndexedDrawCount > 0u && ![self _flushPendingIndexedDraws])) return;
     if (_drop) [self _dropKeep];
     _cmdBuf->_onceBelow.on = false;
