@@ -674,26 +674,47 @@ static void compare(int rounds, unsigned seed) {
 // Tells whether the rule still works afterwards, what it costs, and how long the list is.
 static void history(int jobs) {
     auto median = [](std::vector<double> &a) { std::sort(a.begin(), a.end()); return a[a.size() / 2]; };
+    // This Mac's slow cores need 3.4 times as long for a commit as its fast ones, and nobody can say where a look runs or when it moves. A fixed piece of work
+    // right before and after each commit needs as much longer there, so a commit counts in units of that work: about 9.3 on fast cores, 10.4 on slow ones.
+    struct Look { bool first; double cost[2]; };
+    auto core = [] {
+        const uint64_t t = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+        uint64_t x = t | 1;
+        for (int i = 0; i < 2000; ++i) x = x * 0x9e3779b97f4a7c15ull ^ x >> 29;
+        static volatile uint64_t sink; sink = x;
+        return (clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - t) / 1000.0;
+    };
     auto look = [&](const char *when) {
-        double us[2]; int gone[2] = {}, tried = 0; uint64_t aged = 0, written = 0, asked = 0;
+        double us[2], work[2], cost[2]; int gone[2] = {}, tried = 0; uint64_t aged = 0, written = 0, asked = 0;
         for (int large = 0; large < 2; ++large) {
-            std::vector<double> t;
+            std::vector<double> t, w, c;
             tried = 0;
             for (int i = 0; i < 300; ++i, ++tried) @autoreleasepool {
                 Pass p(screen, large ? 512 : 64);
                 for (int k = 0; k < 40; ++k) p.draw(kFill, {{0, 0, 20.0f + (float)k, 64}});
+                const double before = core();
                 NSDictionary *got = p.end();
+                const double fixed = (before + core()) / 2;
                 gone[large] += of(got, @"removed") == 39;
                 aged += of(got, @"aged"); written += of(got, @"written"); asked += of(got, @"asked");
                 t.push_back(of(got, @"ns") / 1000.0);
+                w.push_back(fixed);
+                c.push_back(t.back() / fixed);
             }
-            us[large] = median(t);
+            us[large] = median(t); work[large] = median(w); cost[large] = median(c);
         }
-        printf("HISTORY %s: works in %d and %d of %d (slab, pool), at the commit %.2f and %.2f us for 40 draws, list %llu, asked %llu written %llu aged %llu\n",
-               when, gone[0], gone[1], tried, us[0], us[1], nm_v2_host_test_watched(dev), asked, written, aged);
-        return std::pair<bool, double>(gone[0] == tried && gone[1] == tried, std::max(us[0], us[1]));
+        printf("HISTORY %s: works in %d and %d of %d (slab, pool), at the commit %.2f and %.2f us for 40 draws (fixed work %.2f and %.2f, cost %.1f and %.1f), list %llu, asked %llu written %llu aged %llu\n",
+               when, gone[0], gone[1], tried, us[0], us[1], work[0], work[1], cost[0], cost[1], nm_v2_host_test_watched(dev), asked, written, aged);
+        return Look{gone[0] == tried && gone[1] == tried, {cost[0], cost[1]}};
     };
-    const auto young = look("new");
+    // Up to N looks, each time the lowest: other work on this Mac only adds to it. A list that has grown adds to every look.
+    auto shortest = [&](const char *when, int n, const double *enough) {
+        Look all = look(when);
+        const auto done = [&] { return enough && all.cost[0] < enough[0] && all.cost[1] < enough[1]; };
+        while (--n && !done()) { const Look one = look(when); for (int k : {0, 1}) all.cost[k] = std::min(all.cost[k], one.cost[k]); all.first &= one.first; }
+        return all;
+    };
+    const Look young = shortest("new", 6, nullptr);
     const uint64_t listed = nm_v2_host_test_watched(dev);
     id<MTLBuffer> source = [dev newBufferWithLength:65536 options:0];
     const uint64_t t0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
@@ -712,7 +733,8 @@ static void history(int jobs) {
     id<MTLCommandBuffer> last = [queue commandBuffer];
     [last commit]; [last waitUntilCompleted];
     printf("HISTORY %d jobs in %.1f s, list at most %llu\n", jobs, (clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - t0) / 1e9, most);
-    const auto old = look("old");
+    const double limit[2] = {young.cost[0] * 1.4, young.cost[1] * 1.4};
+    const Look old = shortest("old", 20, limit);
     const uint64_t now = nm_v2_host_test_watched(dev);
     const char *e = getenv("NATIVE_METAL_DROP_EXACT");
     if (e && !strcmp(e, "0")) {
@@ -721,7 +743,7 @@ static void history(int jobs) {
     }
     check("works when new and after the jobs", young.first && old.first);
     check("the list has not grown", now <= listed + 8 && most <= listed + 400 && now > 0);
-    check("the commit takes no longer", old.second < young.second * 1.5 + 1.0);
+    check("the commit takes no longer", old.cost[0] < limit[0] && old.cost[1] < limit[1]);
     // The same random passes with buffers whose memory the GPU has written in an earlier life.
     makeMac();
     for (size_t quads : {64, 512}) { sQuads = quads; compare(400, 11u + (unsigned)quads); }

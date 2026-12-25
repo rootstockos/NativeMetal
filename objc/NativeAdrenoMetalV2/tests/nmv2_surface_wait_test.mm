@@ -89,7 +89,7 @@ struct Waiter {
     Waiter(dispatch_block_t what) { dispatch_semaphore_t d = done; [NSThread detachNewThreadWithBlock:^{ @autoreleasepool { what(); } dispatch_semaphore_signal(d); }]; }
     bool ends(int ms) { return over = over || !dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, ms * 1000000LL)); }
 };
-constexpr int kStill = 60, kSoon = 5000;
+constexpr int kStill = 60, kSoon = 5000;  // ms: long enough to see that something waits; and what has to come may take that long on a busy Mac, for the GPU does not go on by itself
 
 // A command buffer that does this: is it held back until the GPU is done? In every way a program can ask.
 static void one(const std::string &name, bool surface, void (^encode)(id<MTLCommandBuffer>)) {
@@ -170,7 +170,7 @@ static void more() {
         [cb addScheduledHandler:^(id<MTLCommandBuffer>) { ++*late; }];
         std::vector<Waiter> all;
         for (int i = 0; i < 8; ++i) all.emplace_back(^{ if (i % 2) [cb waitUntilScheduled]; else [cb waitUntilCompleted]; ++*over; });
-        usleep(kStill * 1000);
+        if (sOn) usleep(kStill * 1000); else within(kSoon, [&] { return late->load() == 1 && over->load() == 4; });
         check("a handler added after the commit", late->load() == !sOn);
         check("eight threads wait", over->load() == (sOn ? 0 : 4));
         nm_v2_host_test_gpu(0);
@@ -217,7 +217,7 @@ static void more() {
             [a commit];
         }
         if (dispatch_semaphore_wait(inside, dispatch_time(DISPATCH_TIME_NOW, kSoon * 1000000LL))) { check(what + ": it is called", false); continue; }
-        const bool still = dispatch_semaphore_wait(out, dispatch_time(DISPATCH_TIME_NOW, kStill * 1000000LL)) != 0;
+        const bool still = dispatch_semaphore_wait(out, dispatch_time(DISPATCH_TIME_NOW, (sOn ? kStill : kSoon) * 1000000LL)) != 0;
         nm_v2_host_test_gpu(0);
         const bool ends = !still || !dispatch_semaphore_wait(out, dispatch_time(DISPATCH_TIME_NOW, kSoon * 1000000LL));
         check(what + ": waits for the GPU", still == sOn);
@@ -255,7 +255,7 @@ static void more() {
         nm_v2_host_test_gpu(1);
         [cb commit];
         Waiter w(^{ [cb waitUntilScheduled]; }), end(^{ [cb waitUntilCompleted]; });
-        check(what + ": first the program waits", w.ends(kStill) != sOn);
+        check(what + ": first the program waits", w.ends(sOn ? kStill : kSoon) != sOn);
         if (!never) nm_v2_host_test_gpu(-6);
         const bool free = w.ends(3000);
         check(what + ": the waiting thread gets free", free);

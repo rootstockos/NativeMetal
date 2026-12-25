@@ -10,6 +10,8 @@ The test binary links:
     nmv2_atlas_test.mm, nmv2_xr10_test.mm, nmv2_video_test.mm, nmv2_cpu_writes_test.mm, nmv2_surface_wait_test.mm, nmv2_display_clear_test.mm, nmv2_cut_test.mm, nmv2_drop_hidden_test.mm and nmv2_repeats_test.mm
     (these two also need this Mac's own GPU),
 against the host SDK's Metal.framework, so no Adreno hardware or kernel extension is needed.
+The first line names the commit and says "clean" or what is changed, the last one "SUITE PASSED" or "SUITE FAILED"; a program that dies does not keep the
+others from running. With --commit nothing is tested unless the files are exactly that commit.
 cpp/pm4-a740/tests/pm4_gen8_descriptors_test.cpp needs nothing but the pm4-a740 sources and runs first.
 
 With --mesa-src/--mesa-build (or NM_MESA_SRC/NM_MESA_BUILD, as for cpp/air-to-nir/tools/run_air_tests.py)
@@ -66,15 +68,53 @@ MESA_LIBS = (
 )
 
 
-def run(cmd: list[str], **kwargs) -> None:
+REPO_ROOT = Path(__file__).resolve().parents[1]
+FAILED: list[str] = []  # one line per test program that did not pass
+RUNS: list[str] = []
+
+
+def build(cmd: list[str], **kwargs) -> None:
+    """A compiler or linker: nothing can be tested without what it makes."""
     subprocess.run(cmd, check=True, **kwargs)
+
+
+def run(cmd: list[str]) -> None:
+    """A test program. One that fails or dies does not keep the others from running, but the suite fails at its end."""
+    name = " ".join("/".join(Path(a).parts[-2:] if a.endswith("/backboardd") else Path(a).parts[-1:]) if "/" in a else a for a in cmd if a != "env")
+    RUNS.append(name)
+    said = 0
+    with subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT) as p:
+        for line in p.stdout:
+            said += line.startswith(b"FAIL")
+            sys.stdout.buffer.write(line)
+            sys.stdout.flush()
+    why = f"died of signal {-p.returncode}, what comes after that in it did not run" if p.returncode < 0 else f"exit code {p.returncode}" if p.returncode else "says FAIL but ends with 0" if said else ""
+    if why:
+        FAILED.append(f"{name}: {why}, {said} x FAIL")
+        print(f"FAIL: {FAILED[-1]}", flush=True)
+
+
+def tree() -> tuple[str, str]:
+    """The commit of the files that are tested, and "clean" or what is changed."""
+    def git(*a: str) -> str:
+        p = subprocess.run(["git", "-C", str(REPO_ROOT), *a], capture_output=True, text=True)
+        return p.stdout.rstrip("\n") if p.returncode == 0 else ""
+    if not git("rev-parse", "--show-toplevel") or Path(git("rev-parse", "--show-toplevel")).resolve() != REPO_ROOT:
+        return "", "no git checkout: nobody can tell which commit this is"
+    changed = git("status", "--porcelain", "--untracked-files=all").splitlines()
+    return git("rev-parse", "HEAD"), "clean" if not changed else f"CHANGED, {len(changed)} files: " + ", ".join(c[3:] for c in changed[:5]) + (" ..." if len(changed) > 5 else "")
 
 
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--mesa-src", default=os.environ.get("NM_MESA_SRC", ""))
     ap.add_argument("--mesa-build", default=os.environ.get("NM_MESA_BUILD", ""))
+    ap.add_argument("--commit", help="fail unless the files are exactly this commit")
     args = ap.parse_args()
+    head, state = tree()
+    print(f"SUITE: {head[:12] or 'unknown commit'}, {state}", flush=True)
+    if args.commit and (state != "clean" or len(args.commit) < 7 or not head.startswith(args.commit.lower())):
+        raise SystemExit(f"SUITE FAILED: these files are not {args.commit}, nothing was tested")
     with_air = bool(args.mesa_src or args.mesa_build)
     if with_air and (not args.mesa_src or not os.path.isfile(os.path.join(args.mesa_build, "src/compiler/nir/libnir.a"))):
         raise SystemExit("--mesa-src and --mesa-build must both point at a host Mesa build (src/compiler/nir/libnir.a)")
@@ -83,7 +123,7 @@ def main() -> int:
         print("SKIP: NativeAdrenoMetalV2 ObjC++ host runtime tests need macOS (Metal.framework)")
         return 0
 
-    repo_root = Path(__file__).resolve().parents[1]
+    repo_root = REPO_ROOT
     sdk = subprocess.check_output(["xcrun", "--sdk", "macosx", "--show-sdk-path"], text=True).strip()
 
     with tempfile.TemporaryDirectory() as td:
@@ -94,7 +134,7 @@ def main() -> int:
         # Without it a commit needs more stack than the queue threads of the tests have.
         env.setdefault("CARGO_PROFILE_DEV_OPT_LEVEL", "1")
 
-        run(
+        build(
             [
                 env.get("CARGO", "cargo"),
                 "build",
@@ -142,7 +182,7 @@ def main() -> int:
 
             def one(src: Path) -> str:
                 obj = td_path / folder / (src.stem + ".o")
-                run(clang + flags + (objc_flags if src.suffix == ".mm" else []) + ["-c", str(src), "-o", str(obj)])
+                build(clang + flags + (objc_flags if src.suffix == ".mm" else []) + ["-c", str(src), "-o", str(obj)])
                 return str(obj)
 
             with concurrent.futures.ThreadPoolExecutor(4) as pool:
@@ -153,7 +193,7 @@ def main() -> int:
         *drop_objs, drop_obj, atlas_obj, xr10_obj, repeats_obj, cut_obj, video_obj, cpu_obj, wait_obj, display_obj = compile_all("a810", ["nmv2_drop_hidden_test.mm", "nmv2_atlas_test.mm", "nmv2_xr10_test.mm", "nmv2_repeats_test.mm", "nmv2_cut_test.mm", "nmv2_video_test.mm", "nmv2_cpu_writes_test.mm", "nmv2_surface_wait_test.mm", "nmv2_display_clear_test.mm"], ["-DNM_PM4_CHIP=A8XX", "-DNM_DEFAULT_CHIP_ID=0x44010000u"])
 
         words = td_path / "pm4_gen8_descriptors_test"
-        run(clang + ["-DNM_PM4_CHIP=A8XX", str(pm4_dir / "tests" / (words.name + ".cpp")),
+        build(clang + ["-DNM_PM4_CHIP=A8XX", str(pm4_dir / "tests" / (words.name + ".cpp")),
                      *(str(pm4_dir / "src" / s) for s in ("descriptors_a740.cpp", "ubwc_a740.cpp")), "-o", str(words)])
         run([str(words)])
         mesa_libs: list[str] = []
@@ -174,7 +214,7 @@ def main() -> int:
 
             def compile_air(name: str) -> str:
                 obj = td_path / ("air_" + Path(name).stem + ".o")
-                run(mesa_flags + ["-c", str(air_dir / "src" / name), "-o", str(obj)])
+                build(mesa_flags + ["-c", str(air_dir / "src" / name), "-o", str(obj)])
                 return str(obj)
 
             with concurrent.futures.ThreadPoolExecutor() as pool:
@@ -198,7 +238,7 @@ def main() -> int:
                                 ("nmv2_objc_runtime_test", [runtime_obj, *objs])):
             bin_path = td_path / name
             bin_path.parent.mkdir(exist_ok=True)
-            run(
+            build(
                 [
                     "xcrun",
                     "clang++",
@@ -250,8 +290,16 @@ def main() -> int:
                 run(["env", "NATIVE_METAL_CUT_PASSES=1", str(compositor), "20"])
                 run(["env", "NATIVE_METAL_CUT_PASSES_DEFAULT=0", str(bin_path), "20"])
             run([str(bin_path)])
-    return 0
+    if tree() != (head, state):
+        FAILED.append("the files changed while they were tested")
+    for line in FAILED:
+        print(f"SUITE: {line}")
+    print(f"SUITE {'FAILED' if FAILED else 'PASSED'}: {len(RUNS)} runs, {len(FAILED)} not passed, {head[:12] or 'unknown commit'}, {state}", flush=True)
+    return 1 if FAILED else 0
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    try:
+        raise SystemExit(main())
+    except subprocess.CalledProcessError as e:
+        raise SystemExit(f"SUITE FAILED: not everything could be built, so the tests did not run to their end: {e.cmd[0]} ended with {e.returncode}")
