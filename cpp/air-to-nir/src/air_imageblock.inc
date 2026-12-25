@@ -3,6 +3,8 @@
 // memory. Dispatch constants give them a disjoint range after static and
 // dynamically-sized threadgroup allocations.
 nir_def *imageblock_parameter(unsigned field) {
+    if (opts_.direct_write)   // as large as the group, and nowhere: width, height, base, bytes of a pixel
+        return nir_imm_int(&b_,field<2 ? (int)b_.shader->info.workgroup_size[field] : field==2 ? 0 : (int)imageblock_stride_);
     nir_def *table=make_bindless_handle(stage_desc_set(),31);
     struct _nir_load_ubo_indices idx{};
     idx.align_mul=4;
@@ -17,6 +19,12 @@ bool lower_imageblock_call(const std::string &name, const AirInst &inst,
     auto zero = [&](unsigned i) {
         uint64_t value;
         return i<args.size() && eval_const_u64(args[i].ssa,value) && value==0;
+    };
+    auto zero2 = [&](unsigned i) {   // a constant vector
+        nir_def *v=i<args.size() ? args[i].ssa : nullptr;
+        if (!v || nir_def_instr(v)->type!=nir_instr_type_load_const) return false;
+        for (unsigned c=0;c<v->num_components;++c) if (nir_const_value_as_uint(nir_instr_as_load_const(nir_def_instr(v))->value[c],v->bit_size)) return false;
+        return true;
     };
     auto vec2 = [&](unsigned i) {
         return i<args.size() && args[i].ssa && args[i].ssa->num_components==2;
@@ -73,6 +81,23 @@ bool lower_imageblock_call(const std::string &name, const AirInst &inst,
     nir_def *texture=make_tex_mip_write_bindless_handle(args[0].ptr,lod);
     if (!texture) return false;
     meta_.has_imageblock_write = true;
+    if (opts_.direct_write) {
+        // Not the store itself, but a mark for direct_write.hpp: the coordinate holds the place and the size.
+        if (!zero(3) && !zero2(3)) return fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC,"direct write: not from the first pixel of the block on");
+        if (!zero(6)) return fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC,"direct write: a smaller level");
+        meta_.direct_write_stride = imageblock_stride_;
+        struct _nir_load_shared_indices load{};
+        load.align_mul=elem_bytes;
+        nir_def *v=_nir_build_load_shared(&b_,count,elem_bytes*8u,base,load);
+        nir_def *color=resize_vec(is_f32 ? v : nir_f2f32(&b_,v),4);
+        nir_def *place=nir_vec4(&b_,nir_channel(&b_,dst,0),nir_channel(&b_,dst,1),nir_channel(&b_,extent,0),nir_channel(&b_,extent,1));
+        struct _nir_bindless_image_store_indices write{};
+        write.image_dim=GLSL_SAMPLER_DIM_2D;
+        write.format=PIPE_FORMAT_NONE;
+        write.src_type=nir_type_float32;
+        _nir_build_bindless_image_store(&b_,texture,place,nir_imm_int(&b_,0),color,nir_imm_int(&b_,0),write);
+        return true;
+    }
     auto begin_axis = [&](unsigned axis) {
         auto *var=create_temp_var(glsl_uint_type(),"imageblock_index");
         nir_store_var(&b_,var,nir_imm_int(&b_,0),1);

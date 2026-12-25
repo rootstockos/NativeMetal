@@ -1198,6 +1198,19 @@ static inline bool nm_v2_gen8_depth_ubwc(void) {
     }();
     return sOn;
 }
+// NATIVE_METAL_DIRECT_WRITE, 0 turns it off: a kernel that only fills its imageblock and stores it gets a second pipeline, where each thread stores its own pixel
+// (NM_AIR_FLAG_DIRECT_WRITE). See _pipelineForDirectWriteInGroupsOf: and _directWriteInto:. The programs that get no variables: NM_DIRECT_WRITE_DEFAULT.
+// Measured on the phone in the render server: 0.3 to 0.5 ms less per job in the notification center and in unlock.
+#ifndef NM_DIRECT_WRITE_DEFAULT
+#define NM_DIRECT_WRITE_DEFAULT 1
+#endif
+static inline bool nm_v2_direct_write(void) {
+    static const bool sOn = [] {
+        const char *e = getenv("NATIVE_METAL_DIRECT_WRITE");
+        return e && (e[0] == '0' || e[0] == '1') && !e[1] ? e[0] == '1' : NM_DIRECT_WRITE_DEFAULT != 0;
+    }();
+    return sOn;
+}
 static inline NSUInteger nm_v2_effective_sample_count(NSUInteger requested, uint32_t chipId) {
     const NSUInteger s = requested ? requested : 1;
     return (nm_v2_single_sample_enabled(chipId) && s > 1) ? 1 : s;
@@ -12932,6 +12945,9 @@ struct NMV2FastSpecEntry {
     BOOL _exactGroups;                              // compiled for a grid whose last groups are only partly full
     std::atomic<bool> _exactAsked;                  // _exactPipeline is decided; nil: this kernel does not need one
     NMV2ComputePipelineState *_exactPipeline;
+    std::atomic<uint32_t> _directAsked;             // 1: _directPipeline is being made, 2: it is decided; nil: this kernel cannot have one
+    NMV2ComputePipelineState *_directPipeline;
+    MTLSize _directGroup;                           // and it is for groups of this size
     uint32_t _globalAddrBufMask;
     uint32_t _idivUboCount;
     uint32_t _idivUboSlots[8];
@@ -12948,6 +12964,7 @@ struct NMV2FastSpecEntry {
                                                             uboSpecValues:(const uint32_t *)uboSpecValues
                                                                uboSpecKey:(NSString *)uboSpecKey;
 - (NMV2ComputePipelineState *)_pipelineForPartlyFullGroups;
+- (NMV2ComputePipelineState *)_pipelineForDirectWriteInGroupsOf:(MTLSize)group;
 @end
 
 static constexpr uint32_t kNMV2MaxVertexBindings = 16;
@@ -14691,6 +14708,7 @@ static inline NMV2RenderPipelineState *nm_v2_as_render_pso(__unsafe_unretained i
                                                      uboSpecOffsets:(const uint32_t *)uboSpecOffsets
                                                       uboSpecValues:(const uint32_t *)uboSpecValues
                                                         exactGroups:(BOOL)exactGroups
+                                                        directWrite:(BOOL)directWrite
                                                               error:(NSError **)error;
 @end
 
@@ -21820,7 +21838,8 @@ static BOOL nm_v2_compile_air_function_ex(NMV2DeviceState *st, NMV2Function *fn,
                                           const uint32_t *uboSpecSlots = nullptr,
                                           const uint32_t *uboSpecOffsets = nullptr,
                                           const uint32_t *uboSpecValues = nullptr,
-                                          BOOL exactGroups = NO) {
+                                          BOOL exactGroups = NO,
+                                          BOOL directWrite = NO) {
     if (outDeferred) *outDeferred = NO;
     if (fn && ![fn _ensureGlirCompiled:error]) {
         return NO;
@@ -21855,7 +21874,7 @@ static BOOL nm_v2_compile_air_function_ex(NMV2DeviceState *st, NMV2Function *fn,
         // P0-2 fast-path: if another thread already compiled this unspecialized/unlinked MTLFunction,
         // reuse its immutable IR3 + reflection immediately without freeing or rewriting ivars.
         if (!constantValues && resolvedLinked.count == 0 && rasterSampleCount <= 1u && !hasLocalOverride &&
-            !binningPass && globalAddrBufferMask == 0u && uboSpecCount == 0u && !exactGroups &&
+            !binningPass && globalAddrBufferMask == 0u && uboSpecCount == 0u && !exactGroups && !directWrite &&
             fn->_hasAirCompiled && fn->_ir3Bytecode && fn->_ir3Bytecode.length > 0) {
             return YES;
         }
@@ -21917,6 +21936,7 @@ static BOOL nm_v2_compile_air_function_ex(NMV2DeviceState *st, NMV2Function *fn,
         }
         if (exactGroups) req.flags |= NM_AIR_FLAG_EXACT_GROUPS;
         if (fn->_drawnOnce) req.flags |= NM_AIR_FLAG_DRAWN_ONCE;
+        if (directWrite) req.flags |= NM_AIR_FLAG_DIRECT_WRITE;
         req.global_addr_buffer_mask = globalAddrBufferMask;
         const uint32_t clampedUboSpec =
             (uboSpecCount > 0u && uboSpecSlots && uboSpecOffsets && uboSpecValues)
@@ -24920,6 +24940,7 @@ static NMV2VisibleFunctionTable *nm_v2_new_visible_function_table(id<MTLDevice> 
                                                                                                uboSpecOffsets:nullptr
                                                                                                 uboSpecValues:nullptr
                                                                                                   exactGroups:YES
+                                                                                                  directWrite:NO
                                                                                                         error:&err];
             const char *why = made ? nullptr : err.localizedDescription.UTF8String ?: "?";
             if (made && made->_maxThreads != 0u && (_maxThreads == 0u || made->_maxThreads < _maxThreads)) {   // the program was told a larger limit
@@ -24939,6 +24960,47 @@ static NMV2VisibleFunctionTable *nm_v2_new_visible_function_table(id<MTLDevice> 
 #else
     return self;
 #endif
+}
+// The pipeline that stores without the imageblock, or nil: this one has to do. It is for the size of the first groups that were asked for. Made on another
+// thread, because it is only faster: until it is there the first one runs.
+- (NMV2ComputePipelineState *)_pipelineForDirectWriteInGroupsOf:(MTLSize)group {
+#if NM_V2_HAS_AIR_COMPILER
+    const uint32_t asked = _directAsked.load(std::memory_order_acquire);
+    if (asked == 2u) return _directPipeline && !memcmp(&_directGroup, &group, sizeof group) ? _directPipeline : nil;
+    uint32_t none = 0u;
+    if (asked || !_directAsked.compare_exchange_strong(none, 1u, std::memory_order_acq_rel)) return nil;
+    _directGroup = group;
+    id<MTLDevice> dev = _device;
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{ @autoreleasepool {
+        const uint32_t size[3] = {(uint32_t)group.width, (uint32_t)group.height, (uint32_t)group.depth};
+        NSError *err = nil;
+        NMV2ComputePipelineState *made = !dev || !self->_hasAirCompiled || !self->_function || self->_globalAddrBufMask ? nil :
+            (NMV2ComputePipelineState *)[(NMV2DeviceMethods *)dev _newComputePipelineStateWithFunction:self->_function
+                                                                                       linkedFunctions:self->_linkedFunctionsDescriptor
+                                                                                    preloadedLibraries:self->_preloadedLibraries
+                                                                                                 label:self->_label
+                                                                                     localSizeOverride:size
+                                                                                  globalAddrBufferMask:0u
+                                                                                          uboSpecCount:0u
+                                                                                          uboSpecSlots:nullptr
+                                                                                        uboSpecOffsets:nullptr
+                                                                                         uboSpecValues:nullptr
+                                                                                           exactGroups:NO
+                                                                                           directWrite:YES
+                                                                                                 error:&err];
+        const char *why = made ? nullptr : err.localizedDescription.UTF8String ?: "nothing to compile";
+        // What it reads has to be known: only textures and buffers that are bound one by one. See _directWriteInto:.
+        if (made && (!made->_hasBindingReflection || made->_usesArgbufSlots || made->_usesBufferVaTable || made->_argbufTpPtrCount || made->_rwBufSlotMask ||
+                     __builtin_popcountll(made->_rwTexSlotMaskLo) + __builtin_popcountll(made->_rwTexSlotMaskHi) != 1 || made->_imageblockSampleBytes || made->_sharedSizeBytes)) {
+            made = nil;
+            why = "it reaches more than what is bound";
+        }
+        nm_v2_diag_logf("direct write fn=%s %ux%u: %s", self->_function->_name.UTF8String ?: "?", size[0], size[1], why ?: "made");
+        self->_directPipeline = made;
+        self->_directAsked.store(2u, std::memory_order_release);
+    } });
+#endif
+    return nil;
 }
 - (BOOL)_eligibleForTpgSpecialization {
     return (!_isTpgSpecialized &&
@@ -25040,6 +25102,7 @@ static NMV2VisibleFunctionTable *nm_v2_new_visible_function_table(id<MTLDevice> 
                                                         uboSpecOffsets:uboSpecOffsets
                                                          uboSpecValues:uboSpecValues
                                                            exactGroups:_exactGroups
+                                                           directWrite:NO
                                                                  error:&specErr];
     NMV2ComputePipelineState *result =
         [specPso isKindOfClass:[NMV2ComputePipelineState class]]
@@ -37225,6 +37288,36 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
         [self useHeap:(heaps ? heaps[i] : nil)];
     }
 }
+// Whether the texture that `p` writes shares no memory with anything it reads: with the imageblock, a group has read everything before it stores its first pixel.
+// Its own slot is the exception, there the shader waits.
+- (BOOL)_directWriteInto:(__unsafe_unretained NMV2ComputePipelineState *)p {
+    const uint32_t to = p->_rwTexSlotMaskLo ? (uint32_t)__builtin_ctzll(p->_rwTexSlotMaskLo) : 64u + (uint32_t)__builtin_ctzll(p->_rwTexSlotMaskHi);
+    __unsafe_unretained NMV2Texture *written = _boundTextures[to], *root = written;
+    if (!written) return NO;
+    while (root->_parentTexture) root = root->_parentTexture;
+    static thread_local std::vector<NMV2CmdPhysAccess> mine, others;
+    mine.clear(); others.clear();
+    nm_v2_append_texture_accesses(mine, written, NO);
+    for (uint32_t w = 0; w < 2u; ++w) for (uint64_t used = w ? _csTexMaskHi & p->_usedTexSlotMaskHi : _csTexMaskLo & p->_usedTexSlotMaskLo; used; used &= used - 1ULL) {
+        const uint32_t slot = w * 64u + (uint32_t)__builtin_ctzll(used);
+        __unsafe_unretained NMV2Texture *t = _boundTextures[slot];
+        if (!t || slot == to) continue;
+        nm_v2_append_texture_accesses(others, t, NO);
+        while (t->_parentTexture) t = t->_parentTexture;
+        if (t == root || (t->_iosurface && t->_iosurface == root->_iosurface) || (t->_parentBuffer && t->_parentBuffer == root->_parentBuffer) ||
+            (t->_heap && t->_heap == root->_heap)) return NO;
+    }
+    const uint32_t shift = p->_isOpenCL ? 3u : 0u;
+    for (uint32_t used = (_csBufMask >> shift) & p->_usedBufSlotMask; used; used &= used - 1u) {
+        const uint32_t slot = (uint32_t)__builtin_ctz(used) + shift;
+        __unsafe_unretained NMV2Buffer *b = slot < kNMV2MaxComputeBufferSlots ? _boundBuffers[slot] : nil;
+        if (!b) continue;
+        if (b == root->_parentBuffer || (b->_heap && b->_heap == root->_heap)) return NO;
+        nm_v2_append_buffer_subrange_access(others, b, 0ULL, (uint64_t)b->_length, NO);
+    }
+    for (const NMV2CmdPhysAccess &a : mine) for (const NMV2CmdPhysAccess &b : others) if (nm_v2_phys_ranges_may_overlap(a.range, b.range)) return NO;
+    return YES;
+}
 - (void)_dispatchInternalWithGrid:(MTLSize)threadgroupsPerGrid
                 nonUniformThreads:(MTLSize)nonUniformThreads
                    indirectBuffer:(NMV2Buffer *)indirectBuf
@@ -37246,11 +37339,10 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
         return;
     }
     NMV2ComputePipelineState *origPipe = _unspecializedPipeline ? _unspecializedPipeline : _pipeline;
-    if (nonUniformThreads.width != 0u &&
+    const BOOL partlyFull = nonUniformThreads.width != 0u &&
         (nonUniformThreads.width % threadsPerThreadgroup.width != 0u || nonUniformThreads.height % threadsPerThreadgroup.height != 0u ||
-         nonUniformThreads.depth % threadsPerThreadgroup.depth != 0u)) {
-        origPipe = [origPipe _pipelineForPartlyFullGroups];
-    }
+         nonUniformThreads.depth % threadsPerThreadgroup.depth != 0u);
+    if (partlyFull) origPipe = [origPipe _pipelineForPartlyFullGroups];
     uint32_t largeBufMask = 0u;
     if (origPipe->_hasAirCompiled && origPipe->_function) {
         const uint32_t openClShiftSpec = origPipe->_isOpenCL ? 3u : 0u;
@@ -37353,7 +37445,15 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
         (origPipe->_pvtmemSizePerItem != 0u || wantNoSalu1x1Disp ||
          wantSubgroupW64Disp || wantSmallTpgDisp || wantWgsSpecDisp));
     NMV2ComputePipelineState *activePipe = origPipe;
-    if (origPipe->_hasAirCompiled && origPipe->_function &&
+    NMV2ComputePipelineState *direct = nil;
+    if (origPipe->_imageblockSampleBytes && nm_v2_direct_write() && !partlyFull && !wantGaMask && threadsPerThreadgroup.depth == 1u &&
+        (!_imageblockWidth || _imageblockWidth == threadsPerThreadgroup.width) && (!_imageblockHeight || _imageblockHeight == threadsPerThreadgroup.height)) {
+        direct = [origPipe _pipelineForDirectWriteInGroupsOf:threadsPerThreadgroup];
+        if (direct && ![self _directWriteInto:direct]) direct = nil;
+    }
+    if (direct) {
+        activePipe = direct;
+    } else if (origPipe->_hasAirCompiled && origPipe->_function &&
         (wantGaMask != origPipe->_globalAddrBufMask || rawUboCnt > 0u || needTpgCheck)) {
         const uint32_t reqW = (uint32_t)threadsPerThreadgroup.width;
         const uint32_t reqH = (uint32_t)threadsPerThreadgroup.height;
@@ -49673,6 +49773,7 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
                                        uboSpecOffsets:nullptr
                                         uboSpecValues:nullptr
                                           exactGroups:NO
+                                          directWrite:NO
                                                 error:error];
 }
 
@@ -49687,8 +49788,9 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
                                                      uboSpecOffsets:(const uint32_t *)uboSpecOffsets
                                                       uboSpecValues:(const uint32_t *)uboSpecValues
                                                         exactGroups:(BOOL)exactGroups
+                                                        directWrite:(BOOL)directWrite
                                                               error:(NSError **)error {
-    NMV2CompileNote note(exactGroups ? "edge" : localSizeOverride || globalAddrBufferMask || uboSpecCount ? "dispatch" : "compute");
+    NMV2CompileNote note(directWrite ? "direct" : exactGroups ? "edge" : localSizeOverride || globalAddrBufferMask || uboSpecCount ? "dispatch" : "compute");
     if (note.on()) {
         NMV2CompileNote::add(note.names, label);
         note.names += ':';
@@ -49723,7 +49825,7 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
             (fn->_isStitched && fn->_stitchData != nil && !fn->_stitchData->_nodes.empty());
     }
     const BOOL needsCloneCompile =
-        hasAirSource && (hasLocalOverride || globalAddrBufferMask != 0u || uboSpecCount > 0u || exactGroups ||
+        hasAirSource && (hasLocalOverride || globalAddrBufferMask != 0u || uboSpecCount > 0u || exactGroups || directWrite ||
                          (resolvedLinked.count > 0 && missingLinked == 0));
     if (needsCloneCompile) {
         NMV2Function *specFn = nm_v2_clone_function_for_compile(fn);
@@ -49731,7 +49833,7 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
                                            hasLocalOverride ? localSizeOverride : nullptr,
                                            preloadedLibraries, NO,
                                            globalAddrBufferMask,
-                                           uboSpecCount, uboSpecSlots, uboSpecOffsets, uboSpecValues, exactGroups)) {
+                                           uboSpecCount, uboSpecSlots, uboSpecOffsets, uboSpecValues, exactGroups, directWrite)) {
             nm_v2_diag_logf("newComputePipelineState -> nil (spec/linked compile failed fn=%s err=%s)",
                             fn->_name.UTF8String ?: "",
                             (error && *error) ? (*error).localizedDescription.UTF8String : "unknown");
@@ -49756,6 +49858,7 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
     (void)uboSpecOffsets;
     (void)uboSpecValues;
     (void)exactGroups;
+    (void)directWrite;
     if (resolvedLinked.count > 0) {
         missingLinked += (uint32_t)resolvedLinked.count;
     }
@@ -49781,6 +49884,7 @@ static NMV2Function *nm_v2_make_empty_depth_only_fs(id<MTLDevice> device) {
             fn->_inlineSamplerCount, globalAddrBufferMask, uboSpecCount,
         };
         CC_SHA256_Update(&lctx, layoutWords, (CC_LONG)sizeof(layoutWords));
+        if (directWrite) CC_SHA256_Update(&lctx, "direct write", 12);
         if (exactGroups) CC_SHA256_Update(&lctx, "exact groups", 12);
         // Kernels that ask for the size of their group and for the size asked for can compile to the same code; only the first need _exactPipeline.
         else if (fn->_csNumWorkgroupsConstid != 0xFCu) CC_SHA256_Update(&lctx, fn->_sourceHash, 32);
@@ -52754,6 +52858,17 @@ extern "C" BOOL nm_v2_host_test_exact_groups(id<MTLComputeCommandEncoder> encode
     for (int k = 0; k < 3; ++k) grid[k] = e->_hasLastDpWords ? e->_lastDpWords[4 + k] : ~0u;
     if (code) *code = e->_pipeline->_function->_ir3Bytecode;
     return e->_pipeline->_exactGroups;
+}
+// Whether the last dispatch ran the pipeline that stores without the imageblock, how much local memory it has, and the compiled code.
+extern "C" BOOL nm_v2_host_test_direct_write(id<MTLComputeCommandEncoder> encoder, uint32_t *local, NSData **code) {
+    NMV2ComputeCommandEncoder *e = (NMV2ComputeCommandEncoder *)encoder;
+    if (local) *local = e->_pipeline->_sharedSizeBytes + e->_pipeline->_imageblockSampleBytes;
+    if (code) *code = e->_pipeline->_function->_ir3Bytecode;
+    return e->_unspecializedPipeline->_directPipeline && e->_pipeline == e->_unspecializedPipeline->_directPipeline;
+}
+// 0: never asked for, 1: being made, 2: decided.
+extern "C" uint32_t nm_v2_host_test_direct_write_asked(id<MTLComputePipelineState> pipeline) {
+    return ((NMV2ComputePipelineState *)pipeline)->_directAsked.load(std::memory_order_acquire);
 }
 extern "C" uint32_t nm_v2_host_test_texture_hw_sample_count(id<MTLTexture> tex) {
     return [(id)tex isKindOfClass:[NMV2Texture class]] ? nm_v2_tex_hw_sample_count((NMV2Texture *)tex) : 0u;

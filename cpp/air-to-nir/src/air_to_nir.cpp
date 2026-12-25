@@ -3404,7 +3404,7 @@ private:
                     return fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC, "unsupported imageblock layout or stage");
                 }
                 imageblock_stride_ = arg.type_size;
-                uses_buffer_va_table_ = true;
+                if (!opts_.direct_write) uses_buffer_va_table_ = true;   // where the block lies, see imageblock_parameter
                 meta_.uses_bindless = true;
                 // air.imageblock_data addresses this implicit block. It
                 // is not a texture argument or a host buffer binding.

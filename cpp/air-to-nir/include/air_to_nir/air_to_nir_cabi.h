@@ -65,6 +65,8 @@ enum NmAirCompileFlags {
     NM_AIR_FLAG_EXACT_GROUPS     = 1u << 11, /* Compute: for a dispatchThreads whose last groups are only partly full; base_group holds the grid */
     NM_AIR_FLAG_DRAWN_ONCE       = 1u << 12, /* Fragment: one draw instead of a picture drawn opaque and then blended over itself (src/drawn_once.hpp). Fails if
                                               * the shader is not of that kind. The reflection's local_size[0] and [1] then hold the number of its color. */
+    NM_AIR_FLAG_DIRECT_WRITE     = 1u << 13, /* Compute: a kernel that only fills its imageblock and stores it writes the texture directly (src/direct_write.hpp).
+                                              * Needs local_size_override. Fails if the kernel is not of that kind. */
 };
 
 enum NmAirReflectionFlags {

@@ -52,6 +52,7 @@ struct LoweringOptions {
     bool binning_pass = false;
     bool exact_groups = false;  // src/exact_groups.hpp
     bool drawn_once = false;    // src/drawn_once.hpp
+    bool direct_write = false;  // src/direct_write.hpp
     bool capture_nir = false;
     bool capture_disasm = false;
     uint32_t raster_sample_count = 1u;
@@ -127,6 +128,7 @@ struct LoweredReflectionMeta {
     bool uses_subgroups = false;
     bool uses_shared_mem = false;
     bool has_imageblock_write = false;
+    uint32_t direct_write_stride = 0;  // bytes of a pixel of the imageblock, if direct_write was asked for and the kernel stores its block
     bool uses_simdgroup_matrix = false;
 };
 

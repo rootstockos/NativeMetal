@@ -3,6 +3,7 @@
 #ifdef NM_AIR_HAS_MESA
 #include "exact_groups.hpp"
 #include "drawn_once.hpp"
+#include "direct_write.hpp"
 #endif
 #include "air_to_nir/mtlb_parser.hpp"
 
@@ -5987,7 +5988,8 @@ bool run_frontend_nir_passes(nir_shader *nir, std::string &budget_err,
                              bool has_imageblock_write = false,
                              uint32_t chip_id = 0u,
                              bool *out_used_shfl_deriv = nullptr,
-                             bool exact_groups = false) {
+                             bool exact_groups = false,
+                             uint32_t direct_write_stride = 0u) {
     nir_lower_continue_constructs(nir);
     promote_readonly_ssbo_can_reorder(nir);
     mark_readonly_global_loads(nir);
@@ -6006,7 +6008,24 @@ bool run_frontend_nir_passes(nir_shader *nir, std::string &budget_err,
     if (has_imageblock_write && nir->info.stage == MESA_SHADER_COMPUTE) {
         nir_opt_copy_prop(nir);
         nir_opt_dce(nir);
-        if (parallelize_single_lane_imageblock_writes(nir)) {
+        if (direct_write_stride) {
+            // What function constants switch off is not in the way of the kernel's form. They come through variables, some of them arrays.
+            for (bool more = true; more;) {
+                more = nir_opt_constant_folding(nir);
+                more |= nir_opt_deref(nir);
+                more |= nir_lower_vars_to_ssa(nir);
+                more |= nir_opt_copy_prop(nir);
+                more |= nir_opt_remove_phis(nir);
+                more |= nir_opt_dead_cf(nir);
+                more |= nir_opt_cse(nir);
+                more |= nir_opt_dce(nir);
+            }
+            nir_remove_dead_variables(nir, nir_var_function_temp, nullptr);
+            if (const char *no = DirectWrite(nir, direct_write_stride).lower()) {
+                budget_err = std::string("direct write: ") + no;
+                return false;
+            }
+        } else if (parallelize_single_lane_imageblock_writes(nir)) {
             nir_opt_copy_prop(nir);
             nir_opt_dce(nir);
         }
@@ -11366,7 +11385,7 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
                                         uint32_t chip_id,
                                         const AirModule &mod,
                                         const AirEntryPointMeta &entry,
-                                        const LoweringOptions &opts,
+                                        const LoweringOptions &given,
                                         void *mesa_ir3_safe_compiler) {
     LoweringResult res;
 #ifndef NM_AIR_HAS_MESA
@@ -11375,11 +11394,15 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
     (void)chip_id;
     (void)mod;
     (void)entry;
-    (void)opts;
+    (void)given;
     res.status = NM_AIR_ERR_BACKEND_UNAVAILABLE;
     res.error_detail = "air-to-nir compiled without NM_AIR_HAS_MESA backend";
     return res;
 #else
+    // The machine code of a direct write is looked at below.
+    LoweringOptions looked_at;
+    if (given.direct_write) { looked_at = given; looked_at.capture_disasm = true; }
+    const LoweringOptions &opts = given.direct_write ? looked_at : given;
     auto *compiler = static_cast<struct ir3_compiler *>(mesa_ir3_compiler);
     auto *safe_compiler = static_cast<struct ir3_compiler *>(mesa_ir3_safe_compiler);
     if (!compiler) {
@@ -11398,6 +11421,12 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
 
     nir_shader *nir = built.nir;
     res.meta = std::move(built.meta);
+    if (opts.direct_write && !res.meta.direct_write_stride) {
+        ralloc_free(nir);
+        res.status = NM_AIR_ERR_UNSUPPORTED_INTRINSIC;
+        res.error_detail = "direct write: no imageblock is stored";
+        return res;
+    }
 
 #ifndef NDEBUG
     nir_validate_shader(nir, "air-to-nir raw");
@@ -11405,9 +11434,10 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
     std::string budget_err;
     bool used_shfl_deriv = false;
     if (!run_frontend_nir_passes(nir, budget_err, res.meta.has_imageblock_write,
-                                 chip_id, &used_shfl_deriv, opts.exact_groups && entry.stage == AirStage::Compute)) {
+                                 chip_id, &used_shfl_deriv, opts.exact_groups && entry.stage == AirStage::Compute,
+                                 res.meta.direct_write_stride)) {
         ralloc_free(nir);
-        res.status = NM_AIR_ERR_IR3_COMPILE_FAILED;
+        res.status = res.meta.direct_write_stride ? NM_AIR_ERR_UNSUPPORTED_INTRINSIC : NM_AIR_ERR_IR3_COMPILE_FAILED;
         res.error_detail = std::move(budget_err);
         return res;
     }
@@ -12920,6 +12950,16 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
 
     if (opts.capture_disasm && v->disasm_info.disasm) {
         res.disasm_text = v->disasm_info.disasm;
+    }
+    if (given.direct_write) {
+        if (const char *no = direct_write_machine_code(res.disasm_text)) {
+            res = {};
+            res.status = NM_AIR_ERR_UNSUPPORTED_INTRINSIC;
+            res.error_detail = std::string("direct write: ") + no;
+            ir3_shader_destroy(shader);
+            return res;
+        }
+        if (!given.capture_disasm) res.disasm_text.clear();
     }
 
     NmAirReflection &refl = res.reflection;
